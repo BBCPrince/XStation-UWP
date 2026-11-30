@@ -6,7 +6,7 @@
 
 XStation provides a console dashboard, game details and settings, USB discovery, Wi-Fi transfer, and on-console import/preparation for supported PS4 game dumps supplied by the user.
 
-Version **0.1.4.81** starts Bloodborne at **30 FPS** by default and preserves an explicit **60 FPS** choice. It includes the color, crash and paging fixes from 0.1.4.80. Download the MSIX from [Releases](https://github.com/BBCPrince/XStation-UWP/releases).
+Version **0.1.4.86** adds built-in lighter textures for Bloodborne to reduce memory use and improve performance, a visible preparation progress screen, and log export to Xbox storage without a USB drive. Bloodborne still defaults to 30 FPS. Download the MSIX from [Releases](https://github.com/BBCPrince/XStation-UWP/releases).
 
 [Game compatibility and FPS](docs/COMPATIBILITY.md) | [Build from source](docs/BUILD.md) | [Runtime build guide](docs/RUNTIMES.md) | [Source scope](SOURCE-SCOPE.md) | [Third-party notices](THIRD_PARTY_NOTICES.md)
 
@@ -25,7 +25,7 @@ Recorded **Xbox Series X Developer Mode** results from earlier development binar
 
 Use the listed game version and matching title ID from the [compatibility list](docs/COMPATIBILITY.md). Other updates or regions are unverified and may fail preparation. These are game versions, separate from XStation's own app version.
 
-**Bloodborne mod note:** XStation ships no game files and no mods. Since November 22, 2026 the developer's Bloodborne testing has used the [Potatoborne](https://www.nexusmods.com/bloodborne/mods/387) performance mod (by Kyoski), installed separately in the game's files; the FPS above were recorded earlier, without it. See [Bloodborne and the Potatoborne mod](docs/COMPATIBILITY.md#bloodborne-and-the-potatoborne-mod).
+**Bloodborne texture note:** Version 0.1.4.86 creates lighter textures locally from your game files on first Play, keeping the originals. Earlier FPS figures above were recorded without mods. Some later development tests used the separately installed [Potatoborne](https://www.nexusmods.com/bloodborne/mods/387) mod; it is not included. See [Bloodborne textures and mod history](docs/COMPATIBILITY.md#bloodborne-and-the-potatoborne-mod).
 
 These are scene-specific results, not whole-game FPS guarantees. TLOU's optional frame-generated output is separate from real game FPS. See the **[full compatibility list](docs/COMPATIBILITY.md)** for settings, test references, known limits and build differences.
 

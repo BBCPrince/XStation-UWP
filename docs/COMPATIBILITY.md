@@ -1,6 +1,6 @@
 # Game compatibility and performance
 
-Last reviewed: **2026-11-22**. These are recorded **Xbox Series X Developer Mode** results, not general emulator compatibility claims. Version 0.1.4.25 addresses a TLOU startup buffer-arena assertion reported on Series S; a full Series S gameplay test is not established by these records. No complete campaign has been verified for any title.
+Last reviewed: **2026-11-30**. These are recorded **Xbox Series X Developer Mode** results, not general emulator compatibility claims. Version 0.1.4.25 addresses a TLOU startup buffer-arena assertion reported on Series S; a full Series S gameplay test is not established by these records. No complete campaign has been verified for any title.
 
 **Build scope:** gameplay results below come from earlier installed development binaries. The source rebuild documented in [BUILD-VALIDATION.json](BUILD-VALIDATION.json) passed build/package checks, but has **not** been gameplay-tested. Rebuilding this repository does not guarantee the same results. God of War and Detroit's later development tests also differ from their packaged engine snapshots.
 
@@ -37,20 +37,12 @@ Use these game versions with the listed title IDs. Other updates and regions are
 
 ## Bloodborne and the Potatoborne mod
 
-- **XStation does not include any game files or mods.** You supply your own game dump; nothing from a mod is in the
-  MSIX or in this repository.
-- The Bloodborne figures in the table above were recorded **November 7–13, 2026, without mods**.
-- From **November 22, 2026** the developer's test Xbox has had the
-  [Potatoborne](https://www.nexusmods.com/bloodborne/mods/387) performance mod (by Kyoski, v1.0) installed in the
-  game's files, so Bloodborne testing from that date on ran **with** it. The mod lowers texture resolution, removes
-  cloth physics and corpses, and cuts some map objects and effects; it lowered peak memory in the recorded tests.
-  Without it, expect higher memory use and possibly lower FPS.
-- Installing it is optional and done by you: copy the mod's files over the matching files in the prepared game's
-  `GameData109\dvdroot_ps4` folder (for example `DevelopmentFiles\XStation\Games\CUSA00900\GameData109\dvdroot_ps4`
-  on the Xbox), after keeping a backup of the files it replaces.
-- Known issue, under investigation: after dying or teleporting, some surfaces can show wrong colors (a glow, a purple
-  sheen, or a dark room) until the area loads again. It was seen with the mod installed; whether the mod plays a part
-  is not established.
+- **XStation includes no game assets or mod files.** Version 0.1.4.86 generates a lighter texture pack locally from your own Bloodborne 1.09 files on first Play. It keeps the originals and writes a separate `GameData109-lite` folder, requiring about **2.2 GB** of extra storage.
+- The generated pack drops the two largest mip levels of supported textures, with a minimum size of 64 pixels. This reduces texture detail and memory use; it is separate from rendering resolution. Existing compatible lite folders are reused.
+- A preparation progress screen appears while the pack is made, then the game starts automatically. Bloodborne defaults to **30 FPS**; an explicit 60 FPS choice remains saved.
+- The FPS figures in the table above were recorded **November 7–13, 2026, without mods**. They are historical measurements, not new benchmarks for 0.1.4.86.
+- Some development tests on **November 22–24, 2026** used the separately installed [Potatoborne](https://www.nexusmods.com/bloodborne/mods/387) mod by Kyoski. It reduces textures and changes additional game content. It was subsequently removed from the test console; neither that mod nor its files are bundled with XStation.
+- Version 0.1.4.80 introduced fixes for the incorrect glow/colors and loading crashes. Full-game stability remains unverified.
 
 ## Test scope
 

@@ -17,6 +17,7 @@
 #include <winrt/Windows.UI.ViewManagement.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.Media.Animation.h>
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
@@ -40,7 +41,9 @@
 #include "pkg_extract.h"
 #include "game_prepare.h"
 #include "tlou_assets.h"
+#include "bb_lite.h"
 #include "qr_code.h"
+#include "third_party/miniz/miniz.h"
 #include <fileapifromapp.h>
 #include <winrt/Windows.Networking.h>
 #include <winrt/Windows.Networking.Connectivity.h>
@@ -254,6 +257,40 @@ int CheckPkgsCompatible(const std::vector<std::wstring>& pkgs, const std::wstrin
         result = GameMatchData(titleId, scratch, enginesRoot, engine, detail) ? 1 : 0;
     DeleteTreeFromApp(scratch);
     return result;
+}
+// The address other devices reach this console at (a home network address first), or "" when none.
+std::wstring LocalIpv4() {
+    std::wstring address;
+    try {
+        for (auto const& host : Windows::Networking::Connectivity::NetworkInformation::GetHostNames()) {
+            if (host.Type() != Windows::Networking::HostNameType::Ipv4) continue;
+            const std::wstring name = host.CanonicalName().c_str();
+            int a = 0, b = 0;
+            swscanf_s(name.c_str(), L"%d.%d", &a, &b);
+            const bool home = (a == 192 && b == 168) || a == 10 || (a == 172 && b >= 16 && b <= 31);
+            if (address.empty() || home) address = name;
+            if (home) break;
+        }
+    } catch (...) {}
+    return address;
+}
+// One whole file read through CreateFileFromAppW (as CopyFileThroughApp). False with `error` set.
+bool ReadFileThroughApp(const std::wstring& from, std::vector<uint8_t>& data, std::wstring& error) {
+    HANDLE in = CreateFileFromAppW(from.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (in == INVALID_HANDLE_VALUE) { error = L"open (error " + std::to_wstring(GetLastError()) + L")"; return false; }
+    LARGE_INTEGER size{};
+    GetFileSizeEx(in, &size);
+    data.resize(size_t(size.QuadPart));
+    size_t at = 0;
+    bool ok = true;
+    while (at < data.size()) {
+        DWORD got = 0;
+        if (!ReadFile(in, data.data() + at, DWORD(std::min<size_t>(data.size() - at, 1 << 20)), &got, nullptr)) { error = L"read (error " + std::to_wstring(GetLastError()) + L")"; ok = false; break; }
+        if (!got) { data.resize(at); break; }
+        at += got;
+    }
+    CloseHandle(in);
+    return ok;
 }
 // A game's save folder: Bloodborne's engine keeps saves in game-user, the others in tlou-bb194-user.
 std::wstring SaveFolder(const std::wstring& local, const std::wstring& id) {
@@ -505,6 +542,7 @@ struct DashApp : ApplicationT<DashApp> {
     std::atomic<bool> updateReady{false};
     bool updateTestDev = false;
     bool savesBusy = false;               // a save export or import is running
+    std::wstring logsSavedName, logsSavedAddress;  // 2026-11-30: the logs zip saved on the console (confirmKind 7)
     std::vector<std::wstring> importChoices; // exports of the selected game on the USB drive, newest first
     size_t importPick = 0;
     std::wstring importRoot;              // that USB drive
@@ -513,7 +551,7 @@ struct DashApp : ApplicationT<DashApp> {
     std::atomic<bool> deleting{false}, deleteFinished{false};
     std::atomic<uint64_t> deletedFiles{0}, deleteFailures{0};
     std::wstring deletingTitle;
-    bool devPlay = false, devDelete = false, devLogs = false;
+    bool devPlay = false, devDelete = false, devLogs = false, devLogsConsole = false;
     int devWait = 0;
     std::vector<UsbItem> usb;
     std::map<std::wstring, std::pair<int, std::wstring>> compatCache; // CompatKey -> (compat, compatNote); UI thread only
@@ -620,6 +658,10 @@ struct DashApp : ApplicationT<DashApp> {
     // XStation (2026-11-13): pop-up notification (why the last game closed); hides itself, or B closes it.
     Border toast{nullptr};
     TextBlock toastTitle{nullptr}, toastBody{nullptr};
+    // 2026-11-28: the "Getting <game> ready" box in the middle of the screen (ShowBusy), not only the notice line
+    Border busy{nullptr};
+    TextBlock busyTitle{nullptr}, busyBody{nullptr}, busyPercent{nullptr};
+    ProgressBar busyBar{nullptr};
     Media::TranslateTransform toastMove{nullptr};
     std::chrono::steady_clock::time_point toastUntil{};
     bool toastShown = false;
@@ -1299,6 +1341,45 @@ struct DashApp : ApplicationT<DashApp> {
         }
         canvas.Children().Append(toast);
 
+        // `busy` dims the whole screen; the card in its middle is solid, so nothing behind it shows through.
+        busy = Border();
+        busy.Background(Solid(190, 0, 0, 0));
+        busy.Visibility(Visibility::Collapsed);
+        Border busyCard;
+        busyCard.Width(640);
+        busyCard.HorizontalAlignment(HorizontalAlignment::Center);
+        busyCard.VerticalAlignment(VerticalAlignment::Center);
+        busyCard.Background(Solid(255, 14, 22, 38));
+        busyCard.BorderBrush(White(60));
+        busyCard.BorderThickness(Thickness{1, 1, 1, 1});
+        busyCard.CornerRadius(CornerRadius{12, 12, 12, 12});
+        busyCard.Padding(Thickness{32, 28, 32, 30});
+        busy.Child(busyCard);
+        {
+            StackPanel words;
+            words.Spacing(12);
+            busyTitle = Text(L"", 24);
+            busyTitle.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+            busyBody = Text(L"", 15, White(215));
+            busyBody.TextWrapping(TextWrapping::Wrap);
+            busyBody.TextTrimming(TextTrimming::None);
+            busyBar = ProgressBar();
+            busyBar.Minimum(0);
+            busyBar.Maximum(100);
+            busyBar.Height(10);
+            busyBar.Margin(Thickness{0, 8, 0, 0});
+            busyBar.Foreground(Solid(255, 70, 150, 255));
+            busyBar.Background(White(40));
+            busyPercent = Text(L"", 20);
+            busyPercent.HorizontalAlignment(HorizontalAlignment::Right);
+            words.Children().Append(busyTitle);
+            words.Children().Append(busyBody);
+            words.Children().Append(busyBar);
+            words.Children().Append(busyPercent);
+            busyCard.Child(words);
+        }
+        canvas.Children().Append(busy);
+
         Viewbox view;
         view.Stretch(Stretch::Uniform);
         view.Child(canvas);
@@ -1601,7 +1682,22 @@ struct DashApp : ApplicationT<DashApp> {
         detailsText.Visibility(confirmOpen ? Visibility::Visible : Visibility::Collapsed);
         if (detailsView) detailsView.Visibility(detailsOpen && !confirmOpen ? Visibility::Visible : Visibility::Collapsed);
         ShowUpdateQr(confirmOpen && confirmKind == 5);
-        if (confirmOpen && confirmKind == 5) {
+        if (confirmOpen && confirmKind == 6) {
+            detailsText.Text(L"No USB drive found.\n\nSave the logs on this Xbox instead? XStation puts them in one zip file that you can "
+                             L"download to your PC with Xbox Device Portal, the same page you use to install XStation.\n\n"
+                             L"A  Save on this Xbox          B  Cancel");
+        } else if (confirmOpen && confirmKind == 7) {
+            const std::wstring portal = logsSavedAddress.empty() ? L"https://<your Xbox's IP address>:11443" : L"https://" + logsSavedAddress + L":11443";
+            detailsText.Text(L"Logs saved on this Xbox:\n" + logsSavedName +
+                             L"\n\nTo get the file on your PC:\n"
+                             L"1. On your PC, open Xbox Device Portal in a web browser: " + portal + L"\n"
+                             L"   (Dev Home shows this address under Remote Access.)\n"
+                             L"2. Open File explorer.\n"
+                             L"3. Open DevelopmentFiles, then XStation, then Logs.\n"
+                             L"4. Click the download button next to " + logsSavedName + L".\n\n"
+                             L"Send that zip with your bug report. It holds only logs and system info, never saves or game files.\n\n"
+                             L"A or B  Close");
+        } else if (confirmOpen && confirmKind == 5) {
             detailsText.Text(L"XStation " + updateTag + L" is out. You have " + updateMine + L".\n\nWhat's new:\n" + updateNotes +
                              L"\n\nTo update, download the .msix from the release page and install it with Xbox Device Portal "
                              L"(Apps, Add), like before. Your games and saves stay.\n" + updateUrl +
@@ -2979,26 +3075,55 @@ struct DashApp : ApplicationT<DashApp> {
         // Uncharted likewise: its 25 texture dictionaries trimmed (several minutes, once).
         const bool tlouAssets = GameEngineId(g.id) == L"CUSA00552" && TlouAssetsNeeded(g.folder);
         const bool ucAssets = GameEngineId(g.id) == L"CUSA02343" && UnchartedAssetsNeeded(g.folder);
-        if (tlouAssets || ucAssets) {
+        // 2026-11-28: Bloodborne's lite texture pack (bb_lite.cpp): about 2 GB of smaller textures beside the game's
+        // own files, about 300 MiB less memory in play. Made once, from the player's own game files.
+        const bool bbLite = GameEngineId(g.id) == L"CUSA00900" && BloodborneLiteNeeded(g.folder);
+        if (tlouAssets || ucAssets || bbLite) {
             launching = true;
-            notice.Text(tlouAssets ? L"Getting The Last of Us ready: smaller home textures and shader packs from your game files. This takes a few minutes, once."
-                                   : L"Getting Uncharted ready: smaller texture files from your game files. This takes several minutes, once.");
+            const std::wstring readyTitle = L"Getting " + g.title + L" ready";
+            const std::wstring readyBody =
+                tlouAssets ? L"Making smaller home textures and shader packs from your game files. This happens once and takes a few minutes. The game starts by itself when it's done."
+                : bbLite   ? L"Making smaller textures from your game files (about 2 GB on the drive, less memory in play). This happens once and takes a few minutes. The game starts by itself when it's done."
+                           : L"Making smaller texture files from your game files. This happens once and takes several minutes. The game starts by itself when it's done.";
+            ShowBusy(readyTitle, readyBody, bbLite ? 0 : -1);
+            notice.Text(readyTitle + L"…");
             const auto dispatcher = Window::Current().Dispatcher();
-            std::thread([this, keep = get_strong(), dispatcher, tlouAssets, id = g.id, title = g.title, folder = g.folder] {
+            std::thread([this, keep = get_strong(), dispatcher, tlouAssets, bbLite, id = g.id, title = g.title, folder = g.folder] {
                 std::string detail;
                 const auto began = std::chrono::steady_clock::now();
                 if (tlouAssets) TlouPrepareAssets(folder, detail);
+                else if (bbLite) BloodborneMakeLitePack(folder, detail, [this, keep, dispatcher](int permille) {
+                    dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal, [this, keep, permille] {
+                        SetBusyPercent(permille / 10);
+                    });
+                });
                 else UnchartedTrimTextures(folder, detail);
                 const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
                 UsbLog(L"game assets " + folder + L" in " + std::to_wstring((int)s) + L" s\n" + FromUtf8(detail));
                 dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal, [this, keep, id, title] {
                     launching = false;
+                    busy.Visibility(Visibility::Collapsed);
                     StartGame(id, title);
                 });
             }).detach();
             return;
         }
         StartGame(g.id, g.title);
+    }
+
+    // The box in the middle of the screen while a game's files are made ready. percent < 0: a moving bar, no number.
+    void ShowBusy(const std::wstring& title, const std::wstring& body, int percent) {
+        busyTitle.Text(title);
+        busyBody.Text(body);
+        busyBar.IsIndeterminate(percent < 0);
+        busyPercent.Visibility(percent < 0 ? Visibility::Collapsed : Visibility::Visible);
+        if (percent >= 0) SetBusyPercent(percent);
+        busy.Visibility(Visibility::Visible);
+    }
+    void SetBusyPercent(int percent) {
+        percent = std::max(0, std::min(100, percent));
+        busyBar.Value(percent);
+        busyPercent.Text(std::to_wstring(percent) + L"%");
     }
 
     void StartGame(const std::wstring& id, const std::wstring& title) {
@@ -3166,19 +3291,31 @@ struct DashApp : ApplicationT<DashApp> {
         }).detach();
     }
 
-    fire_and_forget ExportLogs() {
-        if (tab != 0 || !detailsOpen || confirmOpen || deleting || launching || savesBusy || games.empty()) co_return;
+    fire_and_forget ExportLogs(bool toConsole = false) {
+        if (tab != 0 || !detailsOpen || (confirmOpen && !toConsole) || deleting || launching || savesBusy || games.empty()) co_return;
         auto keep = get_strong();
         const Game g = games[selected];
         savesBusy = true;
-        notice.Text(L"Copying " + g.title + L" logs to the USB drive…");
         std::wstring root;
-        try {
-            auto drives = co_await KnownFolders::RemovableDevices().GetFoldersAsync();
-            for (auto const& drive : drives) { root = drive.Path().c_str(); break; }
-        } catch (...) {}
-        while (!root.empty() && root.back() == L'\\') root.pop_back();
-        if (root.empty()) { savesBusy = false; UsbLog(L"log export " + g.id + L": no USB drive"); notice.Text(L"No USB drive found. Plug one in and try again."); co_return; }
+        if (!toConsole) {
+            notice.Text(L"Copying " + g.title + L" logs to the USB drive…");
+            try {
+                auto drives = co_await KnownFolders::RemovableDevices().GetFoldersAsync();
+                for (auto const& drive : drives) { root = drive.Path().c_str(); break; }
+            } catch (...) {}
+            while (!root.empty() && root.back() == L'\\') root.pop_back();
+            if (root.empty()) {
+                savesBusy = false;
+                UsbLog(L"log export " + g.id + L": no USB drive, asking to save on the console");
+                notice.Text(L"");
+                confirmKind = 6;
+                confirmOpen = true;
+                Refresh(false);
+                co_return;
+            }
+        } else {
+            notice.Text(L"Saving " + g.title + L" logs on this console…");
+        }
         std::string system;
         {
             const auto v = Windows::ApplicationModel::Package::Current().Id().Version();
@@ -3197,23 +3334,17 @@ struct DashApp : ApplicationT<DashApp> {
                 system += "free on " + ToUtf8(dataRoot) + ": " + ToUtf8(FormatBytes(freeBytes.QuadPart)) + "\r\n";
             system += "game " + ToUtf8(g.title) + " " + ToUtf8(g.id) + " engine " + ToUtf8(GameEngineId(g.id)) + "\r\n";
         }
+        const std::wstring address = toConsole ? LocalIpv4() : L"";
         const auto dispatcher = Window::Current().Dispatcher();
-        std::thread([this, keep, dispatcher, g, root, system] {
-            const std::wstring logs = root + L"\\XStation\\Logs", game = logs + L"\\" + g.id, stamp = SaveStamp(), to = game + L"\\" + stamp;
-            CreateDirectoryFromAppW((root + L"\\XStation").c_str(), nullptr);
-            CreateDirectoryFromAppW(logs.c_str(), nullptr);
-            CreateDirectoryFromAppW(game.c_str(), nullptr);
-            uint64_t files = 0, bytes = 0;
+        std::thread([this, keep, dispatcher, g, root, system, toConsole, address] {
+            const std::wstring stamp = SaveStamp();
+            // The log-type files directly in each folder (no subfolders): {source path, name inside the export}.
+            std::vector<std::pair<std::wstring, std::wstring>> found;
             std::string skipped;
-            std::wstring error;
-            bool ok = CreateDirectoryFromAppW(to.c_str(), nullptr) != 0;
-            if (!ok) error = L"make folder " + to + L" (error " + std::to_wstring(GetLastError()) + L")";
-            // Copies the log-type files directly in `from` (no subfolders) into to\<sub>.
-            auto copyLogs = [&](const std::wstring& from, const std::wstring& sub) {
+            auto listLogs = [&](const std::wstring& from, const std::wstring& sub) {
                 WIN32_FIND_DATAW f;
                 HANDLE h = FindFirstFileExFromAppW((from + L"\\*").c_str(), FindExInfoBasic, &f, FindExSearchNameMatch, nullptr, 0);
                 if (h == INVALID_HANDLE_VALUE) return;
-                bool made = false;
                 do {
                     const std::wstring name = f.cFileName;
                     if (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
@@ -3223,35 +3354,105 @@ struct DashApp : ApplicationT<DashApp> {
                     if (ext != L".log" && ext != L".txt" && ext != L".csv" && ext != L".ini") continue;
                     const uint64_t size = (uint64_t(f.nFileSizeHigh) << 32) | f.nFileSizeLow;
                     if (size > (64ull << 20)) { skipped += ToUtf8(sub + L"\\" + name) + " (too big, " + std::to_string(size >> 20) + " MiB)\r\n"; continue; }
-                    if (!made) { CreateDirectoryFromAppW((to + L"\\" + sub).c_str(), nullptr); made = true; }
-                    std::wstring step;
-                    if (CopyFileThroughApp(from + L"\\" + name, to + L"\\" + sub + L"\\" + name, bytes, step)) ++files;
-                    else skipped += ToUtf8(sub + L"\\" + name) + " (" + ToUtf8(step) + ")\r\n";
+                    found.push_back({from + L"\\" + name, sub + L"\\" + name});
                 } while (FindNextFileW(h, &f));
                 FindClose(h);
             };
-            if (ok) {
-                const std::wstring title = local + L"\\Titles\\" + g.id;
-                copyLogs(title, L"game");
-                for (const wchar_t* user : {L"game-user", L"tlou-bb194-user"}) copyLogs(title + L"\\" + user, std::wstring(L"game\\") + user);
-                copyLogs(dataRoot, L"xstation");
-                if (dataRoot != local) copyLogs(local, L"xstation-app");
-                std::ofstream info(to + L"\\system.txt", std::ios::trunc | std::ios::binary);
-                info << system << files << " log files, " << bytes << " bytes\r\n";
-                if (!skipped.empty()) info << "skipped:\r\n" << skipped;
-                ok = bool(info.flush());
-                if (!ok) error = L"write system.txt";
+            const std::wstring title = local + L"\\Titles\\" + g.id;
+            listLogs(title, L"game");
+            for (const wchar_t* user : {L"game-user", L"tlou-bb194-user"}) listLogs(title + L"\\" + user, std::wstring(L"game\\") + user);
+            listLogs(dataRoot, L"xstation");
+            if (dataRoot != local) listLogs(local, L"xstation-app");
+            uint64_t files = 0, bytes = 0;
+            std::wstring error, where;
+            bool ok = false;
+            if (!toConsole) {
+                const std::wstring logs = root + L"\\XStation\\Logs", game = logs + L"\\" + g.id, to = game + L"\\" + stamp;
+                where = L"XStation\\Logs\\" + g.id + L"\\" + stamp;
+                CreateDirectoryFromAppW((root + L"\\XStation").c_str(), nullptr);
+                CreateDirectoryFromAppW(logs.c_str(), nullptr);
+                CreateDirectoryFromAppW(game.c_str(), nullptr);
+                ok = CreateDirectoryFromAppW(to.c_str(), nullptr) != 0;
+                if (!ok) error = L"make folder " + to + L" (error " + std::to_wstring(GetLastError()) + L")";
+                if (ok) {
+                    for (const auto& [from, rel] : found) {
+                        const std::wstring dest = to + L"\\" + rel;
+                        for (size_t i = to.size() + 1; i < dest.size(); ++i)
+                            if (dest[i] == L'\\') CreateDirectoryFromAppW(dest.substr(0, i).c_str(), nullptr);
+                        std::wstring step;
+                        if (CopyFileThroughApp(from, dest, bytes, step)) ++files;
+                        else skipped += ToUtf8(rel) + " (" + ToUtf8(step) + ")\r\n";
+                    }
+                    std::ofstream info(to + L"\\system.txt", std::ios::trunc | std::ios::binary);
+                    info << system << files << " log files, " << bytes << " bytes\r\n";
+                    if (!skipped.empty()) info << "skipped:\r\n" << skipped;
+                    ok = bool(info.flush());
+                    if (!ok) error = L"write system.txt";
+                }
+                if (!ok) { DeleteTreeFromApp(to); RemoveDirectoryFromAppW(game.c_str()); }
+            } else {
+                // One zip, so Device Portal (which downloads one file at a time) needs a single click.
+                const std::wstring logs = dataRoot + L"\\Logs", name = g.id + L" " + stamp + L".zip", zipPath = logs + L"\\" + name;
+                where = name;
+                CreateDirectoryFromAppW(logs.c_str(), nullptr);
+                mz_zip_archive zip{};
+                ok = mz_zip_writer_init_heap(&zip, 0, 1 << 20) != 0;
+                if (!ok) error = L"start the zip";
+                for (const auto& [from, rel] : found) {
+                    if (!ok) break;
+                    std::vector<uint8_t> data;
+                    std::wstring step;
+                    if (!ReadFileThroughApp(from, data, step)) { skipped += ToUtf8(rel) + " (" + ToUtf8(step) + ")\r\n"; continue; }
+                    std::string inner = ToUtf8(rel);
+                    for (auto& c : inner) if (c == '\\') c = '/';
+                    if (mz_zip_writer_add_mem(&zip, inner.c_str(), data.data(), data.size(), MZ_DEFAULT_COMPRESSION)) { ++files; bytes += data.size(); }
+                    else skipped += inner + " (zip)\r\n";
+                }
+                if (ok) {
+                    std::string text = system + std::to_string(files) + " log files, " + std::to_string(bytes) + " bytes\r\n";
+                    if (!skipped.empty()) text += "skipped:\r\n" + skipped;
+                    ok = mz_zip_writer_add_mem(&zip, "system.txt", text.data(), text.size(), MZ_DEFAULT_COMPRESSION) != 0;
+                    if (!ok) error = L"add system.txt";
+                }
+                void* buffer = nullptr;
+                size_t size = 0;
+                if (ok) { ok = mz_zip_writer_finalize_heap_archive(&zip, &buffer, &size) != 0; if (!ok) error = L"finish the zip"; }
+                if (ok) {
+                    HANDLE out = CreateFileFromAppW(zipPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    DWORD put = 0;
+                    ok = out != INVALID_HANDLE_VALUE && WriteFile(out, buffer, DWORD(size), &put, nullptr) && put == size;
+                    if (!ok) error = L"write " + zipPath + L" (error " + std::to_wstring(GetLastError()) + L")";
+                    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
+                    if (!ok) DeleteFileFromAppW(zipPath.c_str());
+                }
+                mz_zip_writer_end(&zip);  // frees the heap archive too
             }
-            if (!ok) { DeleteTreeFromApp(to); RemoveDirectoryFromAppW(game.c_str()); }
-            UsbLog(L"log export " + g.id + L" -> " + to + (ok ? L" ok " : L" FAILED ") + std::to_wstring(files) + L" files" +
-                   (error.empty() ? L"" : L": " + error));
-            dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal, [this, keep, g, stamp, files, bytes, ok, error] {
+            UsbLog(L"log export " + g.id + (toConsole ? L" (console) -> " : L" -> ") + where + (ok ? L" ok " : L" FAILED ") + std::to_wstring(files) +
+                   L" files" + (error.empty() ? L"" : L": " + error));
+            dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal, [this, keep, g, where, files, bytes, ok, error, toConsole, address] {
                 savesBusy = false;
-                SaveStatus(ok ? L"Copied " + std::to_wstring(files) + L" log files (" + FormatBytes(bytes) + L") to the USB drive: XStation\\Logs\\" +
-                                    g.id + L"\\" + stamp + L". Send that folder with your bug report."
-                              : L"Couldn't copy the logs to the USB drive: " + error + L".", ok);
+                if (toConsole && ok) {
+                    logsSavedName = where;
+                    logsSavedAddress = address;
+                    SaveStatus(L"Saved " + std::to_wstring(files) + L" log files on this console: " + where, true);
+                    confirmKind = 7;
+                    confirmOpen = true;
+                    Refresh(false);
+                    return;
+                }
+                SaveStatus(ok ? L"Copied " + std::to_wstring(files) + L" log files (" + FormatBytes(bytes) + L") to the USB drive: " + where +
+                                    L". Send that folder with your bug report."
+                              : (toConsole ? L"Couldn't save the logs on this console: " : L"Couldn't copy the logs to the USB drive: ") + error + L".", ok);
             });
         }).detach();
+    }
+
+    void ConfirmLogsToConsole() {
+        if (!confirmOpen || confirmKind != 6) return;
+        confirmOpen = false;
+        confirmKind = 0;
+        Refresh(false);
+        ExportLogs(true);
     }
 
     // X in Details: find this game's exports on the USB drive and ask which one to import (X again: the next older).
@@ -3478,7 +3679,7 @@ struct DashApp : ApplicationT<DashApp> {
         if (confirmOpen) {
             if (confirmKind == 5) UpdateSeen();
             confirmOpen = false;
-            if (confirmKind == 4 || confirmKind == 5) confirmKind = 0;
+            if (confirmKind == 4 || confirmKind == 5 || confirmKind == 6 || confirmKind == 7) confirmKind = 0;
             Refresh(false);
             return;
         }
@@ -3601,7 +3802,7 @@ struct DashApp : ApplicationT<DashApp> {
             }
         }
         if ((devPlay || devDelete || devLogs) && devWait && !--devWait) {
-            if (devLogs) { devLogs = false; tab = 0; detailsOpen = true; Refresh(); ExportLogs(); } // dev-export-logs.txt
+            if (devLogs) { devLogs = false; tab = 0; detailsOpen = true; Refresh(); ExportLogs(devLogsConsole); } // dev-export-logs.txt (+ dev-logs-console.txt)
             if (devPlay) { devPlay = false; tab = 0; Refresh(); Play(); }
             if (devDelete) { devDelete = false; AskDelete(); ConfirmDelete(); }
         }
@@ -3616,7 +3817,7 @@ struct DashApp : ApplicationT<DashApp> {
         const uint32_t pressed = buttons & ~padPrevious;
         padPrevious = buttons;
         auto on = [&](GamepadButtons b) { return (pressed & static_cast<uint32_t>(b)) != 0; };
-        if (on(GamepadButtons::A)) { if (confirmOpen) { if (confirmKind == 5) OpenUpdate(); else if (confirmKind == 4) ConfirmImport(); else if (confirmKind == 1) ConfirmFsr(); else if (confirmKind == 2) DeleteConvertedPkgs(); else if (confirmKind == 3) ConfirmUseUp(); else ConfirmDelete(); } else if (tab == 1) CopyUsbSelected(); else Play(); }
+        if (on(GamepadButtons::A)) { if (confirmOpen) { if (confirmKind == 7) Back(); else if (confirmKind == 6) ConfirmLogsToConsole(); else if (confirmKind == 5) OpenUpdate(); else if (confirmKind == 4) ConfirmImport(); else if (confirmKind == 1) ConfirmFsr(); else if (confirmKind == 2) DeleteConvertedPkgs(); else if (confirmKind == 3) ConfirmUseUp(); else ConfirmDelete(); } else if (tab == 1) CopyUsbSelected(); else Play(); }
         if (on(GamepadButtons::X)) {
             if (tab == 1) { if (!confirmOpen) ScanUsb(); }
             else if (confirmOpen && confirmKind == 4) NextImport();
@@ -3675,12 +3876,17 @@ struct DashApp : ApplicationT<DashApp> {
         if (MountMissing()) WakeUsb();
 #ifndef XSTATION_PUBLIC
         updateTestDev = Exists(dataRoot + L"\\dev-update-test.txt"); // test switch: the box shows for any release
+        // 2026-11-28 test switch: the "Getting ready" box at 42% (its look on the PC, with no game to prepare)
+        if (Exists(dataRoot + L"\\dev-busy-test.txt"))
+            ShowBusy(L"Getting Bloodborne ready", L"Making smaller textures from your game files (about 2 GB on the drive, less memory in play). This happens once and takes a few minutes. The game starts by itself when it's done.", 42);
 #endif
         CheckForUpdate();
 #ifndef XSTATION_PUBLIC // the dev-*.txt test switches, none in a public build
         // Developer switches for testing with no controller; absent on a normal install.
         const std::wstring devPlayFile = dataRoot + L"\\dev-autoplay.txt", devDeleteFile = dataRoot + L"\\dev-autodelete.txt";
         const std::wstring devLogsFile = dataRoot + L"\\dev-export-logs.txt"; // 2026-11-18: <title id>: Details + copy its logs to USB
+        // 2026-11-30: with dev-logs-console.txt too, the logs go to the console zip (as A on "No USB drive found").
+        if (Exists(dataRoot + L"\\dev-logs-console.txt")) { devLogsConsole = true; DeleteFileW((dataRoot + L"\\dev-logs-console.txt").c_str()); }
         for (const auto& [file, flag] : {std::pair<std::wstring, bool*>{devPlayFile, &devPlay}, std::pair<std::wstring, bool*>{devDeleteFile, &devDelete},
                                          std::pair<std::wstring, bool*>{devLogsFile, &devLogs}}) {
             std::wifstream dev(file);
@@ -3799,7 +4005,7 @@ struct DashApp : ApplicationT<DashApp> {
             case VK::Down:
                 if (!games.empty() && selected < games.size() && HasFsrUpscale(games[selected].id)) ToggleUpscale(); else ToggleFps();
                 break;
-            case VK::Enter: if (confirmOpen) { if (confirmKind == 5) OpenUpdate(); else if (confirmKind == 4) ConfirmImport(); else if (confirmKind == 1) ConfirmFsr(); else if (confirmKind == 2) DeleteConvertedPkgs(); else if (confirmKind == 3) ConfirmUseUp(); else ConfirmDelete(); } else if (tab == 1) CopyUsbSelected(); else Play(); break;
+            case VK::Enter: if (confirmOpen) { if (confirmKind == 7) Back(); else if (confirmKind == 6) ConfirmLogsToConsole(); else if (confirmKind == 5) OpenUpdate(); else if (confirmKind == 4) ConfirmImport(); else if (confirmKind == 1) ConfirmFsr(); else if (confirmKind == 2) DeleteConvertedPkgs(); else if (confirmKind == 3) ConfirmUseUp(); else ConfirmDelete(); } else if (tab == 1) CopyUsbSelected(); else Play(); break;
             case VK::X: if (tab == 1) { if (!confirmOpen) ScanUsb(); } else AskDelete(); break;
             case VK::Delete: AskDelete(); break;
             case VK::C: ToggleCpu(); break;

@@ -11,7 +11,7 @@ set(XSTATION_PKG_KEYS_DIR "" CACHE PATH "Local folder containing pkg_keys.h (not
 if(NOT EXISTS "${XSTATION_PKG_KEYS_DIR}/pkg_keys.h")
   message(FATAL_ERROR "Provide -DXSTATION_PKG_KEYS_DIR=<local folder containing pkg_keys.h>. See docs/BUILD.md; key material is not included in this repository.")
 endif()
-add_executable(XStation WIN32 native_cache_bridge.cpp game_app.cpp dashboard.cpp transfer.cpp usb_files.cpp pkg_extract.cpp game_prepare.cpp tlou_assets.cpp third_party/miniz/miniz_tinfl.c Package.appxmanifest ${assets})
+add_executable(XStation WIN32 native_cache_bridge.cpp game_app.cpp dashboard.cpp transfer.cpp usb_files.cpp pkg_extract.cpp game_prepare.cpp tlou_assets.cpp bb_lite.cpp third_party/miniz/miniz_tinfl.c third_party/miniz/miniz_tdef.c third_party/miniz/miniz.c third_party/miniz/miniz_zip.c Package.appxmanifest ${assets})
 target_compile_features(XStation PRIVATE cxx_std_20)
 target_include_directories(XStation PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${XSTATION_PKG_KEYS_DIR}")
 target_compile_definitions(XStation PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
