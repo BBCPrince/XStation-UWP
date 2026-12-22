@@ -371,7 +371,9 @@ __declspec(dllexport) int __cdecl bb_uwp_initialize(const char* local, const cha
     if(cpu_profile_enabled)puts("UWP: aggregate CPU renderer timers enabled; overlapping thread times are not a critical-path breakdown");
     snprintf(profile_path,sizeof(profile_path),"%s\\descriptor-updates.txt",local);
     FILE *descriptor_file=fopen(profile_path,"r");
-    // Native 60 is exclusive to Bloodborne. The host persists 30 for FSR.
+    // Native presentation only, even if a previous install left overrides behind.
+    if (!setting("BB_FRAME_GEN","off") || !setting("BB_UPSCALER","none") ||
+        !setting("BB_FSR1","0")) return 5;
     snprintf(profile_path,sizeof(profile_path),"%s\\frame-limit.txt",local);
     FILE *fps_file=fopen(profile_path,"r");
     int target=0;
@@ -379,8 +381,7 @@ __declspec(dllexport) int __cdecl bb_uwp_initialize(const char* local, const cha
         if(fscanf(fps_file,"%d",&target)!=1)target=0;
         fclose(fps_file);
     }
-    const char *frame_gen=getenv("BB_FRAME_GEN");
-    const int native_cpu=target==60 && (!frame_gen || strcmp(frame_gen,"fsr3")!=0);
+    const int native_cpu=target==60;
     if (!setting("BB_XS_NATIVE_60",native_cpu ? "1" : "0")) return 5;
     int deferred_descriptors=native_cpu;
     if(descriptor_file) {
@@ -645,12 +646,6 @@ __declspec(dllexport) int __cdecl bb_uwp_run_game(const char *local,const char *
         if(!strncmp(mode,"30sw",4)) {
             if(!setting("BB_FPS_LIMIT","30"))return 5;
             puts("UWP: frame limit 30 FPS, software limiter only (comparison)");
-        } else if(!strncmp(mode,"30",2) && getenv("BB_FRAME_GEN") && !strcmp(getenv("BB_FRAME_GEN"),"fsr3")) {
-            /* XStation 2026-12-01: frame generation shows two images per game frame: every vblank (sync interval 1),
-               the game held at 30 by the software limiter. */
-            if(!setting("BB_FPS_LIMIT","30") || !setting("BB_PRESENT_MODE","Fifo") ||
-               !setting("BB_DXGI_SYNC_INTERVAL","1"))return 5;
-            puts("UWP: frame limit 30 FPS for the game, frame generation shows 60 (FIFO, DXGI sync interval 1)");
         } else if(!strncmp(mode,"30",2)) {
             if(!setting("BB_FPS_LIMIT","30") || !setting("BB_PRESENT_MODE","Fifo") ||
                !setting("BB_DXGI_SYNC_INTERVAL","2"))return 5;

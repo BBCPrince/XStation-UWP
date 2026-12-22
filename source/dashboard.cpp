@@ -112,13 +112,8 @@ bool RunsAsApp() {
 }
 
 bool HasFpsChoice(const std::wstring& title) { const auto id = GameEngineId(title); return id != L"CUSA07408" && id != L"CUSA02299"; }
-// Games whose 60 is FSR frame generation (the engine has their camera hookup), 30 by default (2026-11-09).
-bool HasFsrChoice(const std::wstring& title) {
-    const auto id = GameEngineId(title);
-    return id == L"CUSA00552" || id == L"CUSA00900";
-}
-// Games with FSR 3.1 upscaling (their engine has the camera hookup and the upscale trigger): Bloodborne (2026-11-09).
-bool HasFsrUpscale(const std::wstring& title) { return GameEngineId(title) == L"CUSA00900"; }
+bool HasFsrChoice(const std::wstring& title) { return GameEngineId(title) == L"CUSA00552"; }
+bool HasResolutionChoice(const std::wstring& title) { return GameEngineId(title) == L"CUSA00900"; }
 // 2026-11-17 (other regions): the engine folder of a title (its own, or the one its image matched).
 bool EngineExists(const std::wstring& package, const std::wstring& title) {
     const std::wstring dir = package + L"\\Engines\\" + GameEngineId(title);
@@ -133,10 +128,9 @@ struct Game {
     uint64_t bytes{}, seconds{}, lastPlayed{};
     int fps = 60; // what the game page shows; Titles\<id>\frame-limit.txt holds 30, or 0 for 60 (the host reads it)
     bool fsr{}; // HasFsrChoice games: 60 = FSR frame generation (Titles\<id>\frame-gen.txt holds 1)
-    bool upscale = false;
     bool scene720 = false;
     const wchar_t* PictureLabel() const {
-        return scene720 ? L"720p" : upscale ? L"540p + FSR" : L"540p";
+        return scene720 ? L"720p" : L"540p";
     }
     bool cpu = false; // the engine's FPS and CPU box: cpu-counter.txt holds 1 or 0; no file = off (every game, 2026-11-15)
 };
@@ -526,18 +520,17 @@ void ScanGames(const std::wstring& root, const std::wstring& package, const std:
         {
             std::ifstream limit(local + L"\\Titles\\" + id + L"\\frame-limit.txt");
             int value = 0;
-            if (limit >> value && value == 30) g.fps = 30;
-            // 2026-11-28: Bloodborne starts at 30 (its engine defaults' frame-limit.txt) until 60 is chosen.
-            else if (!limit.is_open() && id == L"CUSA00900") g.fps = 30;
+            if (HasResolutionChoice(id)) {
+                // Older generated-frame profiles stored 30 as their actual render rate.
+                g.fps = (limit >> value && value == 60) ? 60 : 30;
+            } else if (limit >> value && value == 30) {
+                g.fps = 30;
+            }
         }
-        if (HasFsrUpscale(id)) {
-            std::ifstream upscale(local + L"\\Titles\\" + id + L"\\fsr-upscale.txt");
-            int value = 0;
-            if (upscale >> value) g.upscale = value != 0;
+        if (HasResolutionChoice(id)) {
             std::ifstream scene(local + L"\\Titles\\" + id + L"\\scene-resolution.txt");
             std::string mode;
             if (scene >> mode) g.scene720 = mode == "720p";
-            if (g.scene720) g.upscale = false;
         }
         {
             std::ifstream counter(local + L"\\Titles\\" + id + L"\\cpu-counter.txt");
@@ -549,11 +542,6 @@ void ScanGames(const std::wstring& root, const std::wstring& package, const std:
             int value = 0;
             g.fsr = frameGen >> value && value == 1;
             g.fps = g.fsr ? 60 : 30;
-            if (!g.fsr && GameEngineId(id) == L"CUSA00900") {
-                std::ifstream limit(local + L"\\Titles\\" + id + L"\\frame-limit.txt");
-                int was = 0;
-                if (limit >> was && was == 60) g.fps = 60;
-            }
         }
         games.push_back(std::move(g));
     }
@@ -1910,14 +1898,6 @@ struct DashApp : ApplicationT<DashApp> {
                              FormatBytes(bytes) + L" on the USB drive. This can't be undone: to convert again you'd need the PKG again." +
                              L"\n\nA  Delete          B  Keep it");
         } else if (confirmOpen && confirmKind == 1 && selected < games.size()) {
-            if (GameEngineId(games[selected].id) == L"CUSA00900")
-                detailsText.Text(L"Choose a frame rate for " + games[selected].title + L"\n\n"
-                                 L"Native renders up to 60 FPS. Adaptive buffering reduces delay during steady play.\n\n"
-                                 L"FSR adds frames between the 30 rendered each second. It uses about 90 MB more memory "
-                                 L"and fast movement can smear.\n\n"
-                                 L"Press up on the D-pad again to return to 30 FPS.\n\n"
-                                 L"X  Native 60          A  FSR 60          B  Cancel");
-            else
             detailsText.Text(L"Turn on 60 FPS with FSR for " + games[selected].title + L"?\n\n"
                              L"FSR frame generation adds a made-up picture between every two of the game's frames, so it "
                              L"looks smoother (about 50\u201360 FPS). It uses about 110 MB more memory, and the Xbox has "
@@ -2000,7 +1980,7 @@ struct DashApp : ApplicationT<DashApp> {
         fpsButton.Visibility(fpsChoice ? Visibility::Visible : Visibility::Collapsed);
         hintFps.Visibility(fpsChoice ? Visibility::Visible : Visibility::Collapsed);
         ShowFpsChoice(g);
-        const bool upscaleChoice = HasFsrUpscale(g.id);
+        const bool upscaleChoice = HasResolutionChoice(g.id);
         upscaleButton.Visibility(upscaleChoice ? Visibility::Visible : Visibility::Collapsed);
         hintUpscale.Visibility(upscaleChoice ? Visibility::Visible : Visibility::Collapsed);
         upscaleLabel.Text(g.PictureLabel());
@@ -3422,23 +3402,17 @@ struct DashApp : ApplicationT<DashApp> {
         const std::wstring folder = local + L"\\Titles\\" + g.id;
         CreateDirectoryW((local + L"\\Titles").c_str(), nullptr);
         CreateDirectoryW(folder.c_str(), nullptr);
-        // No file means 60 for every engine; Bloodborne's reads the file itself and knows only 30.
-        // 2026-11-28: Bloodborne's engine defaults hold frame-limit.txt = 30 (copied at its first launch when there
-        // is no file), so its 60 is saved as "60" (uncapped to its engine) instead of deleting the file.
-        if (wanted == 60 && g.id == L"CUSA00900") {
+        // Bloodborne needs an explicit 60 so first-launch defaults cannot reset it to 30.
+        if (wanted == 30 || HasResolutionChoice(g.id)) {
             std::ofstream limit(folder + L"\\frame-limit.txt", std::ios::trunc);
-            limit << 60;
-            if (!limit.flush()) { notice.Text(L"Couldn't save the FPS choice."); return; }
-        } else if (wanted == 30) {
-            std::ofstream limit(folder + L"\\frame-limit.txt", std::ios::trunc);
-            limit << 30;
+            limit << wanted;
             if (!limit.flush()) { notice.Text(L"Couldn't save the FPS choice."); return; }
         } else if (!DeleteFileW((folder + L"\\frame-limit.txt").c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
             notice.Text(L"Couldn't save the FPS choice.");
             return;
         }
         g.fps = wanted;
-        fpsLabel.Text(std::to_wstring(g.fps) + L" FPS");
+        ShowFpsChoice(g);
         notice.Text(g.title + L" will run at up to " + std::to_wstring(g.fps) + L" FPS.");
     }
 
@@ -3448,15 +3422,15 @@ struct DashApp : ApplicationT<DashApp> {
                       std::to_wstring(g.fps) + L" FPS" + (g.fsr ? L" (FSR)" : L""));
         fpsButton.Width(g.fsr || native ? 150 : 96);
     }
-    void SetFsr(bool on, bool native = false) {
+    void SetFsr(bool on) {
         Game& g = games[selected];
-        if (native && (on || GameEngineId(g.id) != L"CUSA00900")) return;
+        if (!HasFsrChoice(g.id)) return;
         const std::wstring folder = local + L"\\Titles\\" + g.id;
         CreateDirectoryW((local + L"\\Titles").c_str(), nullptr);
         CreateDirectoryW(folder.c_str(), nullptr);
         {
             std::ofstream limit(folder + L"\\frame-limit.txt", std::ios::trunc);
-            limit << (native ? 60 : 30);
+            limit << 30;
             if (!limit.flush()) { notice.Text(L"Couldn't save the FPS choice."); return; }
         }
         if (on) {
@@ -3468,34 +3442,28 @@ struct DashApp : ApplicationT<DashApp> {
             return;
         }
         g.fsr = on;
-        g.fps = on || native ? 60 : 30;
+        g.fps = on ? 60 : 30;
         ShowFpsChoice(g);
-        notice.Text(native ? g.title + L" will render up to 60 FPS without frame generation."
-                  : on ? g.title + L" will use FSR frame generation at 30 rendered FPS."
+        notice.Text(on ? g.title + L" will use FSR frame generation at 30 rendered FPS."
                        : g.title + L" will run at 30 FPS.");
     }
 
     // Bloodborne scene presets are independent of the frame-rate setting.
-    void ToggleUpscale() {
+    void ToggleResolution() {
         if (tab != 0 || detailsOpen || confirmOpen || deleting || launching || games.empty()) return;
         Game& g = games[selected];
-        if (!HasFsrUpscale(g.id)) return;
-        const bool next720 = !g.upscale && !g.scene720;
-        const bool nextFsr = g.scene720;
+        if (!HasResolutionChoice(g.id)) return;
+        const bool next720 = !g.scene720;
         const std::wstring folder = local + L"\\Titles\\" + g.id;
         CreateDirectoryW((local + L"\\Titles").c_str(), nullptr);
         CreateDirectoryW(folder.c_str(), nullptr);
-        std::ofstream file(folder + L"\\fsr-upscale.txt", std::ios::trunc);
         std::ofstream scene(folder + L"\\scene-resolution.txt", std::ios::trunc);
-        file << (nextFsr ? 1 : 0);
         scene << (next720 ? "720p" : "540p");
-        if (!file.flush() || !scene.flush()) { notice.Text(L"Couldn't save the resolution."); return; }
-        g.upscale = nextFsr;
+        if (!scene.flush()) { notice.Text(L"Couldn't save the resolution."); return; }
         g.scene720 = next720;
         upscaleLabel.Text(g.PictureLabel());
         notice.Text(next720 ? L"720p renders at 1280 × 720. Higher memory use may affect performance."
-                    : nextFsr ? L"FSR upscales the 540p scene to 1080p."
-                              : L"540p uses less memory and favors performance.");
+                    : L"540p uses less memory and favors performance.");
     }
 
     // XStation (2026-11-13): the engine's FPS and CPU box on or off, every game (in Details, Y, with Menu): cpu-counter.txt = 1 or 0; the host
@@ -4074,13 +4042,13 @@ struct DashApp : ApplicationT<DashApp> {
         }
     }
 
-    void ConfirmFsr(bool native = false) {
+    void ConfirmFsr() {
         if (!confirmOpen || confirmKind != 1 || selected >= games.size()) return;
-        if (native && GameEngineId(games[selected].id) != L"CUSA00900") return;
+        if (!HasFsrChoice(games[selected].id)) return;
         confirmOpen = false;
         confirmKind = 0;
         Refresh(false);
-        SetFsr(!native, native);
+        SetFsr(true);
     }
 
     void Back() {
@@ -4248,7 +4216,6 @@ struct DashApp : ApplicationT<DashApp> {
         if (on(GamepadButtons::A)) { if (confirmOpen) { if (confirmKind == 7 || confirmKind == 9 || confirmKind == 10) Back(); else if (confirmKind == 8) ConfirmSavesToConsole(); else if (confirmKind == 6) ConfirmLogsToConsole(); else if (confirmKind == 11) SendReport(); else if (confirmKind == 5) OpenUpdate(); else if (confirmKind == 4) ConfirmImport(); else if (confirmKind == 1) ConfirmFsr(); else if (confirmKind == 2) DeleteConvertedPkgs(); else if (confirmKind == 3) ConfirmUseUp(); else ConfirmDelete(); } else if (tab == 1) CopyUsbSelected(); else Play(); }
         if (on(GamepadButtons::X)) {
             if (tab == 1) { if (!confirmOpen) ScanUsb(); }
-            else if (confirmOpen && confirmKind == 1) ConfirmFsr(true);
             else if (confirmOpen && confirmKind == 4) NextImport();
             else if (detailsOpen) AskImport();
             else AskDelete();
@@ -4261,7 +4228,7 @@ struct DashApp : ApplicationT<DashApp> {
         }
         if (tab == 0 && on(GamepadButtons::DPadUp)) ToggleFps();
         if (tab == 0 && on(GamepadButtons::DPadDown)) {
-            if (!games.empty() && selected < games.size() && HasFsrUpscale(games[selected].id)) ToggleUpscale(); else ToggleFps();
+            if (!games.empty() && selected < games.size() && HasResolutionChoice(games[selected].id)) ToggleResolution(); else ToggleFps();
         }
         if (tab == 0 && on(GamepadButtons::Menu)) ToggleCpu();
         if (on(GamepadButtons::B)) Back();
@@ -4443,10 +4410,10 @@ struct DashApp : ApplicationT<DashApp> {
             case VK::Right: Move(1); break;
             case VK::Up: ToggleFps(); break;
             case VK::Down:
-                if (!games.empty() && selected < games.size() && HasFsrUpscale(games[selected].id)) ToggleUpscale(); else ToggleFps();
+                if (!games.empty() && selected < games.size() && HasResolutionChoice(games[selected].id)) ToggleResolution(); else ToggleFps();
                 break;
             case VK::Enter: if (confirmOpen) { if (confirmKind == 7 || confirmKind == 9 || confirmKind == 10) Back(); else if (confirmKind == 8) ConfirmSavesToConsole(); else if (confirmKind == 6) ConfirmLogsToConsole(); else if (confirmKind == 11) SendReport(); else if (confirmKind == 5) OpenUpdate(); else if (confirmKind == 4) ConfirmImport(); else if (confirmKind == 1) ConfirmFsr(); else if (confirmKind == 2) DeleteConvertedPkgs(); else if (confirmKind == 3) ConfirmUseUp(); else ConfirmDelete(); } else if (tab == 1) CopyUsbSelected(); else Play(); break;
-            case VK::X: if (tab == 1) { if (!confirmOpen) ScanUsb(); } else if (confirmOpen && confirmKind == 1) ConfirmFsr(true); else AskDelete(); break;
+            case VK::X: if (tab == 1) { if (!confirmOpen) ScanUsb(); } else AskDelete(); break;
             case VK::Delete: AskDelete(); break;
             case VK::C: ToggleCpu(); break;
             case VK::S: ExportSaves(); break;

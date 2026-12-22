@@ -30,7 +30,7 @@ Use these game versions with the listed title IDs. Other updates and regions are
 ## Reading the numbers
 
 - **TLOU's optional “60 FPS (FSR)” setting uses frame generation.** One recorded run presented **55–59 FPS** while the game itself ran at **28–29.5 FPS**. That is not native 60 FPS simulation/input response; the table uses frame generation off.
-- **Bloodborne** offers 540p, native 720p and 540p upscaled to 1080p with FSR. FSR frame generation is a separate option.
+- **Bloodborne** renders at 540p or 720p with a choice of 30 FPS or Native 60 FPS.
 - **Uncharted's uncapped result is scene-specific.** Later 30-cap tests still recorded loading/streaming dips; one earlier same-route memory test sampled dips to 22–26 FPS.
 - Warm caches improve repeat runs. For example, Bloodborne's cold cache-fill load briefly fell to 3–14 FPS, while the repeat cached load dipped to 42–47; gameplay in that measured scene remained 59–60.
 - These are short development measurements, not a cross-title benchmark. Some captures/profiling introduced hitches. No FPS or memory figure here guarantees stability throughout a game.
@@ -39,7 +39,7 @@ Use these game versions with the listed title IDs. Other updates and regions are
 
 Version 0.1.4.504 averaged **59.45 FPS** in 58 seconds of Xbox Series X gameplay at 720p with Native 60 selected. The measurement excludes the first four seconds after loading. During a transition into a new area, the slowest two seconds averaged **51.2 FPS** and the longest frame took **76 ms**. Memory peaked at 4,937 MiB of the 5,120 MiB app budget.
 
-The fresh-install defaults are 30 FPS and 540p. Select Bloodborne, then press **D-pad Up** and choose **X** for Native 60 or **A** for FSR frame generation. **D-pad Down** changes resolution. Native 60 uses adaptive buffering. FSR frame generation inserts intermediate frames between frames rendered at 30 FPS.
+Starting with 0.1.4.505, select Bloodborne and press **D-pad Up** to switch between 30 FPS and Native 60. **D-pad Down** switches between 540p and 720p. Fresh installs start at 30 FPS and 540p. Native 60 uses adaptive buffering.
 
 The package includes 883 shader records and 1,181 pipeline keys for local shader preparation. An update from an older cache can trigger a one-time rebuild.
 

@@ -6,12 +6,12 @@
 
 XStation provides a console dashboard, game details and settings, USB discovery, Wi-Fi transfer, and on-console import/preparation for supported PS4 game dumps supplied by the user.
 
-**[Download XStation 0.1.4.504 for Xbox (x64 MSIX)](https://github.com/BBCPrince/XStation-UWP/releases/download/v0.1.4.504/XStation-public_0.1.4.504_x64.msix)**
+**[Download XStation 0.1.4.505 for Xbox (x64 MSIX)](https://github.com/BBCPrince/XStation-UWP/releases/download/v0.1.4.505/XStation-public_0.1.4.505_x64.msix)**
 
 **Bloodborne 1.09** starts at 30 FPS and 540p on a fresh install. Select Bloodborne in the library and use the D-pad to change settings.
 
-- **Up** opens the frame rate menu. Press **X** for Native 60 or **A** for FSR frame generation. Press **Up** again to return to 30 FPS.
-- **Down** cycles through 540p, 720p and 540p with FSR upscaling. Choose 540p to reduce memory use.
+- **Up** switches between 30 FPS and Native 60 FPS.
+- **Down** switches between 540p and 720p. Choose 540p to reduce memory use.
 
 The first launch after updating may take longer while shaders rebuild. The release includes optional crash reporting. Review the report on the next launch and press **A** to send or **B** to discard.
 
@@ -23,7 +23,7 @@ Recorded **Xbox Series X Developer Mode** results from the listed builds; **no f
 
 | Game | Tested game version | Recorded FPS | Verified progress |
 | --- | --- | --- | --- |
-| Bloodborne | **1.09** | **59.45 FPS average** in a 58-second Series X test at 720p with Native 60 | Hunter's Dream and Central Yharnam tested across builds. Brief drops can occur when entering a new area. |
+| Bloodborne | **1.09** | **59.45 FPS average** in a 58-second Series X test on 0.1.4.504 at 720p with Native 60 | Hunter's Dream and Central Yharnam tested across builds. Brief drops can occur when entering a new area. |
 | The Last of Us Remastered | **1.00** (base game) | **25–30** in recorded XStation checks; 30 cap | Menus and in-game saved checkpoints; chapter completion not established |
 | Uncharted 1: Drake's Fortune (Nathan Drake Collection) | **1.00** (base collection) | **30 capped**; **58–59 average uncapped** on early boat deck | Early jungle and boat-deck gameplay |
 | God of War (2018) | **1.35** | **16–18**, later standalone development build | Opening gameplay / axe-swing prompt; later trial not integrated into packaged engine |

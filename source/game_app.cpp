@@ -265,14 +265,21 @@ void InitializeRuntime() {
     check_bool(SetEnvironmentVariableW(L"BB_FPS_LIMIT",to_hstring(frameLimitText).c_str()));
     check_bool(SetEnvironmentVariableW(L"BB_VBLANK_HZ",L"60"));
     Log("frame_limit="+frameLimitText+"; guest_vblank_hz=60");
-    // Frame generation presents two images for each 30 FPS game frame.
-    {
+    // Never import legacy interpolation or upscale flags for Bloodborne.
+    if (bbEngine) {
+        if (_putenv_s("BB_FRAME_GEN","off") || _putenv_s("BB_UPSCALER","none") ||
+            _putenv_s("BB_FSR1","0")) {
+            loadError=ERROR_INVALID_DATA; phase=3; return;
+        }
+        check_bool(SetEnvironmentVariableW(L"BB_FRAME_GEN",L"off"));
+        check_bool(SetEnvironmentVariableW(L"BB_UPSCALER",L"none"));
+        check_bool(SetEnvironmentVariableW(L"BB_FSR1",L"0"));
+        Log("frame_generation=off; upscaler=none");
+    } else {
         std::ifstream frameGenFile(localPath+L"\\frame-gen.txt");
         int frameGen=0;
         frameGenFile>>frameGen;
         if (frameGen==1) {
-            // 2026-12-01: Bloodborne's engine has its own frame generation (BB_FRAME_GEN only); the TLOU camera
-            // hookup is for The Last of Us.
             const bool tlouCamera=GameEngineId(titleId)==L"CUSA00552";
             if (_putenv_s("BB_FRAME_GEN","fsr3")!=0 || (tlouCamera && _putenv_s("BB_FG_CAMERA","tlou")!=0)) {
                 loadError=ERROR_INVALID_DATA; phase=3; return;
@@ -282,17 +289,10 @@ void InitializeRuntime() {
         }
         Log(std::string("frame_generation=")+(frameGen==1?"fsr3":"off"));
     }
-    // XStation (2026-11-09): "FSR On / Off" (Bloodborne) writes fsr-upscale.txt = 1 or 0: FSR 3.1 upscaling. No
-    // file: the engine's bbport.ini decides (upscaler=fsr3 in XStation's Bloodborne defaults).
-    {
+    if (!bbEngine) {
         std::ifstream upscaleFile(localPath+L"\\fsr-upscale.txt");
         int upscale=-1;
         upscaleFile>>upscale;
-        if (bbEngine) {
-            std::ifstream scene(localPath+L"\\scene-resolution.txt");
-            std::string mode;
-            if (scene >> mode && mode == "720p") upscale=0;
-        }
         if (upscale==0 || upscale==1) {
             const char* value=upscale==1 ? "fsr3" : "off";
             if (_putenv_s("BB_UPSCALER",value)!=0) { loadError=ERROR_INVALID_DATA; phase=3; return; }
