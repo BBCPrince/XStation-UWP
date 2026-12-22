@@ -69,7 +69,8 @@ void Frame476(u64 tick,u64 dt,u64 made) {
 bool Prepare476(Vulkan::Runtime& rt,u64 room,bool valid) {
     auto& s=Stock();
     const bool high=bb_gc_objects_high.load(std::memory_order_relaxed);
-    const u64 cap=(!valid || high || room<320_MB)?0:room<352_MB?8_MB:room<384_MB?12_MB:16_MB;
+    const unsigned oldCap=room<320_MB?0:room<352_MB?8:room<384_MB?12:16;
+    const u64 cap=(!valid || high)?0:xs506_texture(room>>20,oldCap)*1_MB;
     std::unique_ptr<UniqueImage> drop;
     vk::ImageCreateInfo key{};
     size_t ix=0;
@@ -77,6 +78,7 @@ bool Prepare476(Vulkan::Runtime& rt,u64 room,bool valid) {
     {
         std::unique_lock guard{s.lock,std::try_to_lock};
         if(!guard || s.owner!=&rt)return false;
+        xs506_held(XS506_IMAGE,(unsigned)((s.rawBytes+s.bytes+1023)>>10));
         const bool protect=Ahead483::mode.load(std::memory_order_relaxed)==3 && Learn482::enabled();
         if(protect){
             Reserve484::roomMiB.store(room>>20,std::memory_order_relaxed);
@@ -145,6 +147,7 @@ bool Prepare476(Vulkan::Runtime& rt,u64 room,bool valid) {
         if(!best)return false;
     }
     const auto& inst=rt.GetInstance();
+    if(!xs506_claim(XS506_IMAGE,256,room>>20))return false;
     auto fresh=std::make_unique<UniqueImage>(inst.GetDevice(),inst.GetAllocator());
     {
         struct Saved {

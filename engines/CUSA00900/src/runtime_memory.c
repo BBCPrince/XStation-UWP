@@ -1134,6 +1134,8 @@ static long pager_setting(const char *key, long fallback) {
     const char *at=strstr(pager_settings,key);
     return at ? strtol(at+strlen(key),NULL,10) : fallback;
 }
+#define XS506_OWNER
+#include "shared506.h"
 #include "adaptive398.h"
 static XsRun398 xs_recent_zones398[XS_N/32u];
 static int xs_adaptive398,xs_predict_on398,xs_keep_near398,xs_may_warm398;
@@ -1991,7 +1993,8 @@ static void pager_evict(uintptr_t chunk, unsigned char *copy, int background) {
         const unsigned reserve404=(unsigned)XS437((lane404 || tier404.count<(unsigned)pager_lz437/2u)?640:704);
         if(xs404_valid(packed404) && tier404.count<(unsigned)pager_lz437 &&
            !xs404_space(&tier404,packed404,lane404) && xs404_budget>=reserve404 &&
-           xs404_room(pager_app_usage(),pager_limit)>=reserve404)
+           xs404_room(pager_app_usage(),pager_limit)>=reserve404 &&
+           xs506_claim(XS506_LZ,512,xs404_budget))
             bank404=VirtualAlloc(NULL,XS404_SECTOR,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
     }
     read_lock();
@@ -2175,6 +2178,7 @@ static DWORD WINAPI pager_thread(void *unused) {
         const ULONGLONG now=GetTickCount64();
         uint64_t usage=pager_app_usage();
         xs404_balance(usage);
+        xs506_sample(usage,tier404.count,(unsigned)now);
         static ULONGLONG xs_last;
         static LONG64 xs_prev=-1;
         if (!pager_hot_loaded && runtime_file_user_dir()[0]) {
@@ -2377,7 +2381,9 @@ static DWORD WINAPI pager_thread(void *unused) {
            A cold candidate can be recovered immediately before any disk I/O. */
         const uint64_t xs_need398=usage>xs_goal398 ? (usage-xs_goal398)/PRIVATE_CHUNK : 0;
         const uint64_t need=xs_control398 && plan398.scan && xs_need398<672u ? 672u : xs_need398;
-        const uint64_t want=need+need/2+16;
+        const int early506=xs506_enabled() && xs506_reserve()>=448 && !thrashing &&
+            !urgent && usage && usage<=pager_high && pager_high-usage<(UINT64_C(96)<<20);
+        const uint64_t want=early506 ? 512u : need+need/2+16;
         /* Scan budget (2026-10-31): above the high mark with almost every chunk in use or cooling
          * down, each 100 ms loop walked the whole region table (~76k, up to two wraps) taking
          * read_lock + pager_lock every 128 regions: copy threads stalled behind those locks and the
@@ -2386,7 +2392,7 @@ static DWORD WINAPI pager_thread(void *unused) {
          * found less than wanted pauses sweeping for PAGER_SCAN_BACKOFF_MS (urgent: no pause). */
         static ULONGLONG scan_pause_until=0;
         static uint64_t pass_found=0, pass_seen=0;
-        if ((!xs_control398 || plan398.scan) && usage>pager_high && queued<want && queued<QUEUE/2 && (urgent || now>=scan_pause_until)) {
+        if ((!xs_control398 || plan398.scan) && (usage>pager_high || early506) && queued<want && queued<QUEUE/2 && (urgent || now>=scan_pause_until)) {
             uint64_t target=want-queued;
             const int xs_pace=xs_pace_sweep(sweep_guard,urgent,usage,pager_limit);
             const uint64_t xs_start=pager_trace_on ? pager_qpc() : 0;
@@ -2397,6 +2403,7 @@ static DWORD WINAPI pager_thread(void *unused) {
             const int slice449=xs_pace && pager_limit-usage >= (UINT64_C(256)<<20);
             const uint64_t sweep_cap=slice449 ? 160u : xs_sweep_cap(xs_pace,urgent,rush);
             if (target>sweep_cap) target=sweep_cap;
+            if(early506 && target>64)target=64;
             if(xs_control398 && target>plan398.scan)target=plan398.scan;
             const uint64_t budget=urgent ? (xs_pace ? 2u : 8u)*PAGER_SCAN_PER_LOOP : PAGER_SCAN_PER_LOOP;
             const size_t lock_batch=slice449 ? 16u : xs_pace ? 32u : 128u;
@@ -2490,6 +2497,11 @@ static void pager_start(void) {
         if (b) for (SIZE_T at=0;at<bytes;at+=4096) b[at]=1;
         printf("Pager: test balloon of %ld MiB %s\n",balloon,b ? "committed" : "refused");
     }
+    FILE *switch506=fopen("shared-budget506.txt","rb");
+    const unsigned on506=!switch506 || fgetc(switch506)!='0';
+    if(switch506)fclose(switch506);
+    xs506_init(on506,(unsigned)(pager_limit>>20));
+    printf("XsBudget506 active=%u limit=%u MiB\n",xs506_enabled(),shared506.limit);
     leadStart475();
     pager_active=1;
     HANDLE t1=CreateThread(NULL,0,pager_thread,NULL,0,NULL), t2=CreateThread(NULL,0,pagein_thread,NULL,0,NULL);

@@ -6,9 +6,9 @@
 
 XStation provides a console dashboard, game details and settings, USB discovery, Wi-Fi transfer, and on-console import/preparation for supported PS4 game dumps supplied by the user.
 
-**[Download XStation 0.1.4.505 for Xbox (x64 MSIX)](https://github.com/BBCPrince/XStation-UWP/releases/download/v0.1.4.505/XStation-public_0.1.4.505_x64.msix)**
+**[Download XStation 0.1.4.512 for Xbox (x64 MSIX)](https://github.com/BBCPrince/XStation-UWP/releases/download/v0.1.4.512/XStation-public_0.1.4.512_x64.msix)**
 
-**Bloodborne 1.09** starts at 30 FPS and 540p on a fresh install. Select Bloodborne in the library and use the D-pad to change settings.
+**Bloodborne 1.09** defaults to **720p and Native 60 FPS** on a fresh install. Updates preserve your saved settings. Select Bloodborne in the library and use the D-pad to change settings.
 
 - **Up** switches between 30 FPS and Native 60 FPS.
 - **Down** switches between 540p and 720p. Choose 540p to reduce memory use.

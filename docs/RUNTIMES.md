@@ -75,8 +75,8 @@ Upstream source notices remain in the snapshots, including bbport/shadPS4, FSR/A
 
 Historical validation results and rebuilt component hashes are recorded in [BUILD-VALIDATION.json](BUILD-VALIDATION.json). All five title DLLs and Mesa variants compiled, and the resulting MSIX was inspected for the ten matching x64 DLLs and three metadata file hashes. The test package used the locally supplied Bloodborne patch input. This was a build/package check, not a new gameplay run.
 
-## Bloodborne 0.1.4.505
+## Bloodborne 0.1.4.512
 
 The Bloodborne runtime uses zlib-ng 2.3.3. The launcher and runtime disable frame generation and upscaling even when older settings files are present. CMake downloads the hash-checked zlib-ng archive on first configuration. For an offline build set FETCHCONTENT_SOURCE_DIR_XSTATION_ZLIBNG to an existing copy of the extracted sources.
 
-The optional -Bloodborne720pPatchFile argument to build-all.ps1 and stage-runtimes.ps1 supplies the separate 720p profile. The existing -BloodbornePatchFile argument supplies the default and 540p profiles. These files remain local inputs.
+To match the release, supply both local inputs to `build-all.ps1` or `stage-runtimes.ps1`. Use `-Bloodborne720pPatchFile` for the 720p profile selected on first launch and `-BloodbornePatchFile` for the base and 540p profiles.

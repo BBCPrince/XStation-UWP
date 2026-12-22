@@ -1,11 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 #include "crowd.h"
 
 namespace Vulkan::Compact {
+// Compact graphics and ordinary writes (including compute) share a
+// DescriptorHeap. The heap, its layout cache and its pool queue have one
+// allocator thread at a time. Read the runtime policy once for both paths.
+inline bool DeferUpdates() {
+    static const bool defer_updates = [] {
+        const char* flag = std::getenv("BB_DEFER_DESCRIPTOR_UPDATES");
+        return flag && flag[0] == '1';
+    }();
+    return defer_updates;
+}
+
 using Buffer=vk::DescriptorBufferInfo;
 using Image=vk::DescriptorImageInfo;
 using Type=vk::DescriptorType;
@@ -160,7 +172,11 @@ struct Binding {
         if(!data)return false;
         if(!buffers.empty())std::memcpy(data,buffers.data(),buffers.size_bytes());
         if(!images.empty())std::memcpy(data+buffers.size_bytes(),images.data(),images.size_bytes());
-        const auto set=Crowd::Deferred()?vk::DescriptorSet{}:heap.Commit(layout);
+        // When ordinary writes allocate immediately, reserve this set here
+        // too. Only the update and bind then run on the recorder. Submit
+        // still drains the recorder before advancing the retirement tick.
+        const bool on_recorder = DeferUpdates() && Crowd::Deferred();
+        const auto set = on_recorder ? vk::DescriptorSet{} : heap.Commit(layout);
         ++Crowd::stats.extra[6];
         ++Crowd::stats.descs;
         scheduler.Record([data,device,set,heap=&heap,layout,pipe=x.pipe,handle=x.handle,push](vk::CommandBuffer cmd){

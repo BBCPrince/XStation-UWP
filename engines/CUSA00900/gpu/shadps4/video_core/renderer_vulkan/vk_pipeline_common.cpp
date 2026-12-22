@@ -112,10 +112,7 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
         return;
     }
 
-    static const bool defer_updates = [] {
-        const char* flag = std::getenv("BB_DEFER_DESCRIPTOR_UPDATES");
-        return flag && flag[0] == '1';
-    }();
+    const bool defer_updates = Compact::DeferUpdates();
     if (uses_push_descriptors || (defer_updates && scheduler.IsRecordingDeferred())) {
         if (!scheduler.IsRecordingDeferred()) {
             scheduler.Record([&](vk::CommandBuffer cmdbuf) {

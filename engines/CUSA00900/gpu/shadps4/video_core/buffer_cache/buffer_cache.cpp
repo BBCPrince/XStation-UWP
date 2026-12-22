@@ -1,3 +1,4 @@
+#include "shared506.h"
 #include "extent417.h"
 #include <type_traits>
 #include "ready401.h"
@@ -411,6 +412,7 @@ public:
                 retiring399.start([gpu=&instance]() -> std::unique_ptr<Buffer> {
                     const auto before=BbProcessMemory::Get();
                     if(!before.app_info_valid || before.available_commit<368_MB)return {};
+                    if(!xs506_claim(XS506_MESH,8192,before.available_commit>>20))return {};
                     auto b=TryMesh477(*gpu);
                     const auto after=BbProcessMemory::Get();
                     if(!after.app_info_valid || after.available_commit<352_MB)return {};
@@ -420,10 +422,11 @@ public:
             const auto app=BbProcessMemory::Get();
             const size_t parked=spares.size()+retiring399.size();
             const auto room=app.app_info_valid?app.available_commit>>20:0;
-            reserve399=Mesh477::target(room,parked,slabs.size());
+            xs506_held(XS506_MESH,(unsigned)parked*8192u);
+            reserve399=xs506_mesh(room,parked,slabs.size(),Mesh477::target(room,parked,slabs.size()));
             // A completion can be consumed even when fresh allocation is
             // paused. Keep the existing 896 MiB bound including in-flight work.
-            retiring399.service(spares,reserve399,room>=368 && slabs.size()<80);
+            retiring399.service(spares,reserve399,room>=368 && (!xs506_enabled() || room>=xs506_reserve()+8) && slabs.size()<80);
             reused399=retiring399.recycled.load(std::memory_order_relaxed);
             last_fill=now;
         } else if(!prepare && fills && now>=last_fill+60) {

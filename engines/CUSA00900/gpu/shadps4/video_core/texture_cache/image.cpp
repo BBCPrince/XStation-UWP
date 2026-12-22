@@ -1,3 +1,4 @@
+#include "shared506.h"
 #include "first480.h"
 #include "ahead483.h"
 #include <bitset>
@@ -574,6 +575,7 @@ void XsRefill(const Vulkan::Instance& instance, Vulkan::Runtime& runtime, Common
             info=s.shapes[j].recipe;
             skip=s.shapes[j].skip;
         }
+        if(!xs506_claim(XS506_IMAGE,256,app.available_commit>>20))return;
         const auto start475=Clock::now();
         std::unique_ptr<Image> spare;
         {

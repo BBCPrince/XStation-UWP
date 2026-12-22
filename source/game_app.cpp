@@ -267,14 +267,14 @@ void InitializeRuntime() {
     Log("frame_limit="+frameLimitText+"; guest_vblank_hz=60");
     // Never import legacy interpolation or upscale flags for Bloodborne.
     if (bbEngine) {
-        if (_putenv_s("BB_FRAME_GEN","off") || _putenv_s("BB_UPSCALER","none") ||
+        if (_putenv_s("BB_FRAME_GEN","off") || _putenv_s("BB_UPSCALER","off") ||
             _putenv_s("BB_FSR1","0")) {
             loadError=ERROR_INVALID_DATA; phase=3; return;
         }
         check_bool(SetEnvironmentVariableW(L"BB_FRAME_GEN",L"off"));
-        check_bool(SetEnvironmentVariableW(L"BB_UPSCALER",L"none"));
+        check_bool(SetEnvironmentVariableW(L"BB_UPSCALER",L"off"));
         check_bool(SetEnvironmentVariableW(L"BB_FSR1",L"0"));
-        Log("frame_generation=off; upscaler=none");
+        Log("frame_generation=off; upscaler=off");
     } else {
         std::ifstream frameGenFile(localPath+L"\\frame-gen.txt");
         int frameGen=0;

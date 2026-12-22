@@ -521,8 +521,8 @@ void ScanGames(const std::wstring& root, const std::wstring& package, const std:
             std::ifstream limit(local + L"\\Titles\\" + id + L"\\frame-limit.txt");
             int value = 0;
             if (HasResolutionChoice(id)) {
-                // Older generated-frame profiles stored 30 as their actual render rate.
-                g.fps = (limit >> value && value == 60) ? 60 : 30;
+                // Match first-launch defaults while keeping existing 30 FPS profiles.
+                g.fps = (limit >> value && value == 30) ? 30 : 60;
             } else if (limit >> value && value == 30) {
                 g.fps = 30;
             }
@@ -530,7 +530,7 @@ void ScanGames(const std::wstring& root, const std::wstring& package, const std:
         if (HasResolutionChoice(id)) {
             std::ifstream scene(local + L"\\Titles\\" + id + L"\\scene-resolution.txt");
             std::string mode;
-            if (scene >> mode) g.scene720 = mode == "720p";
+            g.scene720 = !(scene >> mode) || mode == "720p";
         }
         {
             std::ifstream counter(local + L"\\Titles\\" + id + L"\\cpu-counter.txt");
@@ -1181,7 +1181,7 @@ struct DashApp : ApplicationT<DashApp> {
         upscaleButton.Height(40);
         upscaleButton.CornerRadius(CornerRadius{6, 6, 6, 6});
         upscaleButton.Background(White(38));
-        upscaleLabel = Text(L"540p", 15);
+        upscaleLabel = Text(L"720p", 15);
         upscaleLabel.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
         upscaleLabel.HorizontalAlignment(HorizontalAlignment::Center);
         upscaleLabel.VerticalAlignment(VerticalAlignment::Center);

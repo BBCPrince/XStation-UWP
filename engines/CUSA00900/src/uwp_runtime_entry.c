@@ -372,7 +372,7 @@ __declspec(dllexport) int __cdecl bb_uwp_initialize(const char* local, const cha
     snprintf(profile_path,sizeof(profile_path),"%s\\descriptor-updates.txt",local);
     FILE *descriptor_file=fopen(profile_path,"r");
     // Native presentation only, even if a previous install left overrides behind.
-    if (!setting("BB_FRAME_GEN","off") || !setting("BB_UPSCALER","none") ||
+    if (!setting("BB_FRAME_GEN","off") || !setting("BB_UPSCALER","off") ||
         !setting("BB_FSR1","0")) return 5;
     snprintf(profile_path,sizeof(profile_path),"%s\\frame-limit.txt",local);
     FILE *fps_file=fopen(profile_path,"r");

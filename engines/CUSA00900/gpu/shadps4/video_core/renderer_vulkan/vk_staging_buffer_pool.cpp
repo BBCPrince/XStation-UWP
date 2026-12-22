@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shared506.h"
 #include "bbport_toggles.h"
 #include "bbport_process_memory.h"
 #include <algorithm>
@@ -218,7 +219,7 @@ void StagingBufferPool::TrimRing(Ring& ring, bool force) {
                       blocks.size() > keep_blocks;
     if (warm_block) {
         const auto usage = BbProcessMemory::Get();
-        warm_block = usage.app_info_valid && usage.available_commit >= 512_MB;
+        warm_block = usage.app_info_valid && xs506_warm(usage.available_commit>>20);
     }
     for (size_t i = blocks.size(); i-- > 0;) {
         const Block& block = blocks[i];
@@ -312,7 +313,12 @@ bool StagingBufferPool::PaceUpload471(u64 limit,u64 room,bool valid) {
     using namespace XsUpload471;
     Candidate oldest;
     const bool ringsOnly=Window471(oldest);
-    const auto action=plan(limit,UploadAllocatedBytes(),ringsOnly,valid,room,oldest.tick,XsPressure473::enabled());
+    const auto charged=UploadAllocatedBytes();
+    xs506_held(XS506_UPLOAD,charged>soft?(unsigned)((charged-soft)>>10):0);
+    const bool adaptive=XsPressure473::enabled();
+    const bool lend=ringsOnly && valid && adaptive && limit==soft && charged==cap &&
+        oldest.tick && xs506_overlap(room>>20);
+    const auto action=lend ? Action::overlap : plan(limit,charged,ringsOnly,valid,room,oldest.tick,adaptive);
     if(action==Action::normal)return false;
     if(action==Action::submit) {
         // Safe image boundary, all source/detile commands have been recorded.
@@ -380,7 +386,7 @@ u64 StagingBufferPool::UploadPressureBytes() const {
     const auto& blocks = rings[u32(MemoryType::DeviceLocal)].blocks;
     if (!ring_grace_frames || blocks.size() <= keep_blocks) return allocated;
     const auto usage = BbProcessMemory::Get();
-    if (!usage.app_info_valid || usage.available_commit < 512_MB) return allocated;
+    if (!usage.app_info_valid || !xs506_warm(usage.available_commit>>20)) return allocated;
     for (const auto& block : blocks) {
         if (frame - block.last_used_frame < ring_grace_frames &&
             scheduler.IsFree(block.buffer->LastTick())) {
