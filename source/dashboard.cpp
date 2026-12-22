@@ -38,6 +38,10 @@
 #include "dashboard.h"
 #include "transfer.h"
 #include "usb_files.h"
+#include "crash_report.h"
+#ifdef XSTATION_REPORT_CONFIG
+#include "xstation_report_config.h"
+#endif
 #include "pkg_extract.h"
 #include "game_prepare.h"
 #include "tlou_assets.h"
@@ -109,7 +113,10 @@ bool RunsAsApp() {
 
 bool HasFpsChoice(const std::wstring& title) { const auto id = GameEngineId(title); return id != L"CUSA07408" && id != L"CUSA02299"; }
 // Games whose 60 is FSR frame generation (the engine has their camera hookup), 30 by default (2026-11-09).
-bool HasFsrChoice(const std::wstring& title) { return GameEngineId(title) == L"CUSA00552"; }
+bool HasFsrChoice(const std::wstring& title) {
+    const auto id = GameEngineId(title);
+    return id == L"CUSA00552" || id == L"CUSA00900";
+}
 // Games with FSR 3.1 upscaling (their engine has the camera hookup and the upscale trigger): Bloodborne (2026-11-09).
 bool HasFsrUpscale(const std::wstring& title) { return GameEngineId(title) == L"CUSA00900"; }
 // 2026-11-17 (other regions): the engine folder of a title (its own, or the one its image matched).
@@ -126,7 +133,11 @@ struct Game {
     uint64_t bytes{}, seconds{}, lastPlayed{};
     int fps = 60; // what the game page shows; Titles\<id>\frame-limit.txt holds 30, or 0 for 60 (the host reads it)
     bool fsr{}; // HasFsrChoice games: 60 = FSR frame generation (Titles\<id>\frame-gen.txt holds 1)
-    bool upscale = false; // HasFsrUpscale games: off = plain 540p (default); on (fsr-upscale.txt holds 1) = 540p + FSR to 1080p
+    bool upscale = false;
+    bool scene720 = false;
+    const wchar_t* PictureLabel() const {
+        return scene720 ? L"720p" : upscale ? L"540p + FSR" : L"540p";
+    }
     bool cpu = false; // the engine's FPS and CPU box: cpu-counter.txt holds 1 or 0; no file = off (every game, 2026-11-15)
 };
 
@@ -307,6 +318,128 @@ std::wstring SaveStamp() {
     return s;
 }
 
+bool AddTreeToZip(mz_zip_archive& zip, const std::wstring& from, const std::string& prefix, uint64_t& files, uint64_t& bytes, std::wstring& error) {
+    WIN32_FIND_DATAW f;
+    HANDLE h = FindFirstFileExFromAppW((from + L"\\*").c_str(), FindExInfoBasic, &f, FindExSearchNameMatch, nullptr, 0);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND) return true;
+        error = L"list " + from + L" (error " + std::to_wstring(GetLastError()) + L")";
+        return false;
+    }
+    bool ok = true;
+    do {
+        const std::wstring name = f.cFileName;
+        if (name == L"." || name == L"..") continue;
+        const std::string inner = prefix + ToUtf8(name);
+        if (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            ok = AddTreeToZip(zip, from + L"\\" + name, inner + "/", files, bytes, error);
+        } else {
+            std::vector<uint8_t> data;
+            std::wstring step;
+            if (!ReadFileThroughApp(from + L"\\" + name, data, step)) { error = L"read " + from + L"\\" + name + L" (" + step + L")"; ok = false; }
+            else if (!mz_zip_writer_add_mem(&zip, inner.c_str(), data.data(), data.size(), MZ_DEFAULT_COMPRESSION)) { error = L"add " + FromUtf8(inner) + L" to the zip"; ok = false; }
+            else { ++files; bytes += data.size(); }
+        }
+    } while (ok && FindNextFileW(h, &f));
+    FindClose(h);
+    return ok;
+}
+bool OpenZipThroughApp(const std::wstring& path, std::vector<uint8_t>& data, mz_zip_archive& zip, std::wstring& error) {
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (GetFileAttributesExFromAppW(path.c_str(), GetFileExInfoStandard, &a) &&
+        ((uint64_t(a.nFileSizeHigh) << 32) | a.nFileSizeLow) > (512ull << 20)) { error = L"bigger than 512 MB"; return false; }
+    if (!ReadFileThroughApp(path, data, error)) return false;
+    zip = mz_zip_archive{};
+    if (!mz_zip_reader_init_mem(&zip, data.data(), data.size(), 0)) { error = L"not a zip file XStation can read"; return false; }
+    return true;
+}
+static std::string ZipName(mz_zip_archive& zip, mz_uint i) {
+    char name[1024];
+    if (!mz_zip_reader_get_filename(&zip, i, name, sizeof(name))) return {};
+    std::string s = name;
+    for (auto& c : s) if (c == '\\') c = '/';
+    return s;
+}
+bool SaveZipPrefix(mz_zip_archive& zip, const std::wstring& id, std::string& prefix, bool& forGame) {
+    const std::string tid = ToUtf8(id);
+    const mz_uint n = mz_zip_reader_get_num_files(&zip);
+    bool found = false;
+    forGame = false;
+    for (mz_uint i = 0; i < n; ++i) {
+        const std::string s = ZipName(zip, i);
+        if (s.empty()) continue;
+        if (s.find("/" + tid + "/") != std::string::npos || s.rfind(tid + "/", 0) == 0) forGame = true;
+        if (found || mz_zip_reader_is_file_a_directory(&zip, i)) continue;
+        size_t at = s.find("savedata/");
+        while (at != std::string::npos && at && s[at - 1] != '/') at = s.find("savedata/", at + 1);
+        if (at != std::string::npos) { prefix = s.substr(0, at + 9); found = true; }
+    }
+    if (!found) {  // no savedata folder: <user>/<id>/... at the top, or one folder down
+        for (mz_uint i = 0; i < n && !found; ++i) {
+            const std::string s = ZipName(zip, i);
+            if (s.empty() || mz_zip_reader_is_file_a_directory(&zip, i)) continue;
+            const size_t at = s.find("/" + tid + "/");
+            if (at == std::string::npos || at == 0) continue;
+            const size_t user = s.rfind('/', at - 1);
+            prefix = user == std::string::npos ? std::string() : s.substr(0, user + 1);
+            found = true;
+        }
+    }
+    if (found && !forGame) {  // XStation's info.txt (title, then id) beside savedata/
+        const std::string base = prefix.size() >= 9 ? prefix.substr(0, prefix.size() - 9) : std::string();
+        const int at = mz_zip_reader_locate_file(&zip, (base + "info.txt").c_str(), nullptr, 0);
+        size_t size = 0;
+        if (at >= 0) {
+            if (char* text = static_cast<char*>(mz_zip_reader_extract_to_heap(&zip, mz_uint(at), &size, 0))) {
+                forGame = std::string(text, size).find(tid) != std::string::npos;
+                mz_free(text);
+            }
+        }
+    }
+    return found;
+}
+bool ExtractSaveZip(mz_zip_archive& zip, const std::string& prefix, const std::wstring& to, uint64_t& files, uint64_t& bytes, std::wstring& error) {
+    if (!CreateDirectoryFromAppW(to.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        error = L"make folder " + to + L" (error " + std::to_wstring(GetLastError()) + L")";
+        return false;
+    }
+    const mz_uint n = mz_zip_reader_get_num_files(&zip);
+    for (mz_uint i = 0; i < n; ++i) {
+        const std::string s = ZipName(zip, i);
+        if (s.empty() || mz_zip_reader_is_file_a_directory(&zip, i) || s.compare(0, prefix.size(), prefix) != 0) continue;
+        const std::string rel = s.substr(prefix.size());
+        const std::string wrapped = "/" + rel + "/";
+        if (rel.empty() || rel[0] == '/' || rel.find(':') != std::string::npos || wrapped.find("/../") != std::string::npos ||
+            wrapped.find("/./") != std::string::npos || wrapped.find("//") != std::string::npos) {
+            error = L"a name XStation won't unpack: " + FromUtf8(s);
+            return false;
+        }
+        std::wstring dest = to + L"\\" + FromUtf8(rel);
+        for (auto& c : dest) if (c == L'/') c = L'\\';
+        for (size_t k = to.size() + 1; k < dest.size(); ++k)
+            if (dest[k] == L'\\') CreateDirectoryFromAppW(dest.substr(0, k).c_str(), nullptr);
+        mz_zip_archive_file_stat st{};
+        if (!mz_zip_reader_file_stat(&zip, i, &st)) { error = L"read " + FromUtf8(s) + L" in the zip"; return false; }
+        void* data = nullptr;
+        size_t size = 0;
+        if (st.m_uncomp_size) {
+            data = mz_zip_reader_extract_to_heap(&zip, i, &size, 0);
+            if (!data) { error = L"unpack " + FromUtf8(s) + L" (" + FromUtf8(mz_zip_get_error_string(mz_zip_get_last_error(&zip))) + L")"; return false; }
+        }
+        HANDLE out = CreateFileFromAppW(dest.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD put = 0;
+        const bool ok = out != INVALID_HANDLE_VALUE && (!size || (WriteFile(out, data, DWORD(size), &put, nullptr) && put == size)) && FlushFileBuffers(out);
+        const DWORD code = GetLastError();
+        if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
+        if (data) mz_free(data);
+        if (!ok) { error = L"write " + dest + L" (error " + std::to_wstring(code) + L")"; return false; }
+        ++files;
+        bytes += size;
+    }
+    if (!files) { error = L"the zip has no save files"; return false; }
+    return true;
+}
+
 std::wstring FromUtf8(const std::string& text) {
     if (text.empty()) return {};
     const int n = MultiByteToWideChar(CP_UTF8, 0, text.data(), (int)text.size(), nullptr, 0);
@@ -401,6 +534,10 @@ void ScanGames(const std::wstring& root, const std::wstring& package, const std:
             std::ifstream upscale(local + L"\\Titles\\" + id + L"\\fsr-upscale.txt");
             int value = 0;
             if (upscale >> value) g.upscale = value != 0;
+            std::ifstream scene(local + L"\\Titles\\" + id + L"\\scene-resolution.txt");
+            std::string mode;
+            if (scene >> mode) g.scene720 = mode == "720p";
+            if (g.scene720) g.upscale = false;
         }
         {
             std::ifstream counter(local + L"\\Titles\\" + id + L"\\cpu-counter.txt");
@@ -412,6 +549,11 @@ void ScanGames(const std::wstring& root, const std::wstring& package, const std:
             int value = 0;
             g.fsr = frameGen >> value && value == 1;
             g.fps = g.fsr ? 60 : 30;
+            if (!g.fsr && GameEngineId(id) == L"CUSA00900") {
+                std::ifstream limit(local + L"\\Titles\\" + id + L"\\frame-limit.txt");
+                int was = 0;
+                if (limit >> was && was == 60) g.fps = 60;
+            }
         }
         games.push_back(std::move(g));
     }
@@ -543,15 +685,17 @@ struct DashApp : ApplicationT<DashApp> {
     bool updateTestDev = false;
     bool savesBusy = false;               // a save export or import is running
     std::wstring logsSavedName, logsSavedAddress;  // 2026-11-30: the logs zip saved on the console (confirmKind 7)
-    std::vector<std::wstring> importChoices; // exports of the selected game on the USB drive, newest first
+    struct ImportChoice { std::wstring label, source; std::string zipPrefix; bool zip = false; };
+    std::vector<ImportChoice> importChoices;
     size_t importPick = 0;
-    std::wstring importRoot;              // that USB drive
+    std::wstring savesSavedName, savesSavedAddress;  // the saves zip saved on the console (confirmKind 9); the address for 9/10
+    bool devSavesAutoImport = false;      // dev-saves-console.txt "<id> import": take the first console zip without a controller
     TextBlock storage{nullptr};
     int storageWait = 0;
     std::atomic<bool> deleting{false}, deleteFinished{false};
     std::atomic<uint64_t> deletedFiles{0}, deleteFailures{0};
     std::wstring deletingTitle;
-    bool devPlay = false, devDelete = false, devLogs = false, devLogsConsole = false;
+    bool devPlay = false, devDelete = false, devLogs = false, devLogsConsole = false, devSaves = false, devSavesImport = false;
     int devWait = 0;
     std::vector<UsbItem> usb;
     std::map<std::wstring, std::pair<int, std::wstring>> compatCache; // CompatKey -> (compat, compatNote); UI thread only
@@ -837,8 +981,8 @@ struct DashApp : ApplicationT<DashApp> {
         StackPanel options;
         options.Spacing(6);
         OptionRow(options, ButtonChip(L"☰", Color{255, 70, 78, 92}), L"CPU counter (FPS and CPU use, top right)", &dCpu);
-        OptionRow(options, ButtonChip(L"VIEW", Color{255, 70, 78, 92}), L"Export saves to the USB drive", nullptr);
-        OptionRow(options, ButtonChip(L"X", Color{255, 40, 90, 170}), L"Import saves from the USB drive", nullptr);
+        OptionRow(options, ButtonChip(L"VIEW", Color{255, 70, 78, 92}), L"Export saves (to a USB drive, or a zip on this Xbox)", nullptr);
+        OptionRow(options, ButtonChip(L"X", Color{255, 40, 90, 170}), L"Import saves (from a USB drive, or a zip in DevelopmentFiles\\XStation\\Saves)", nullptr);
         OptionRow(options, ButtonChip(L"RS", Color{255, 70, 78, 92}), L"Copy logs to the USB drive (click the right stick; for bug reports)", nullptr);
         detailsView.Children().Append(options);
         dStatusBox = Border();
@@ -1049,7 +1193,7 @@ struct DashApp : ApplicationT<DashApp> {
         upscaleButton.Height(40);
         upscaleButton.CornerRadius(CornerRadius{6, 6, 6, 6});
         upscaleButton.Background(White(38));
-        upscaleLabel = Text(L"FSR On", 15);
+        upscaleLabel = Text(L"540p", 15);
         upscaleLabel.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
         upscaleLabel.HorizontalAlignment(HorizontalAlignment::Center);
         upscaleLabel.VerticalAlignment(VerticalAlignment::Center);
@@ -1223,7 +1367,7 @@ struct DashApp : ApplicationT<DashApp> {
         hintRight.Children().Append(Hint(L"►", L"NEXT", Color{255, 70, 78, 92}));
         hintFps = Hint(L"▲", L"30 / 60 FPS", Color{255, 70, 78, 92});
         hintRight.Children().Append(hintFps);
-        hintUpscale = Hint(L"\u25BC", L"FSR ON / OFF", Color{255, 70, 78, 92});
+        hintUpscale = Hint(L"\u25BC", L"RESOLUTION", Color{255, 70, 78, 92});
         hintUpscale.Visibility(Visibility::Collapsed);
         hintRight.Children().Append(hintUpscale);
         hintRight.Children().Append(Hint(L"A", L"PLAY", Color{255, 40, 140, 70}));
@@ -1697,6 +1841,40 @@ struct DashApp : ApplicationT<DashApp> {
                              L"4. Click the download button next to " + logsSavedName + L".\n\n"
                              L"Send that zip with your bug report. It holds only logs and system info, never saves or game files.\n\n"
                              L"A or B  Close");
+        } else if (confirmOpen && confirmKind == 8 && selected < games.size()) {
+            detailsText.Text(L"No USB drive found.\n\nSave " + games[selected].title + L"'s saves on this Xbox instead? XStation puts them in one zip "
+                             L"file that you can download to your PC with Xbox Device Portal, the same page you use to install XStation. "
+                             L"From there you can put it on another Xbox the same way.\n\n"
+                             L"A  Save on this Xbox          B  Cancel");
+        } else if (confirmOpen && confirmKind == 9) {
+            const std::wstring portal = savesSavedAddress.empty() ? L"https://<your Xbox's IP address>:11443" : L"https://" + savesSavedAddress + L":11443";
+            detailsText.Text(L"Saves saved on this Xbox:\n" + savesSavedName +
+                             L"\n\nTo get the file on your PC:\n"
+                             L"1. On your PC, open Xbox Device Portal in a web browser: " + portal + L"\n"
+                             L"   (Dev Home shows this address under Remote Access.)\n"
+                             L"2. Open File explorer.\n"
+                             L"3. Open DevelopmentFiles, then XStation, then Saves.\n"
+                             L"4. Click the download button next to " + savesSavedName + L".\n\n"
+                             L"To use it on another Xbox: open that Xbox's Device Portal, go to the same Saves folder, upload the zip "
+                             L"there, then open the game's details in XStation and press X.\n\n"
+                             L"A or B  Close");
+        } else if (confirmOpen && confirmKind == 10 && selected < games.size()) {
+            const std::wstring portal = savesSavedAddress.empty() ? L"https://<this Xbox's IP address>:11443" : L"https://" + savesSavedAddress + L":11443";
+            detailsText.Text(L"No exported saves found for " + games[selected].title + L".\n\n"
+                             L"To bring saves over without a USB drive:\n"
+                             L"1. Get the saves zip. On the Xbox that has the saves, open the game's details in XStation and press View "
+                             L"(with no USB drive it offers to save a zip on that Xbox), then download the zip with Device Portal.\n"
+                             L"2. On your PC, open this Xbox's Device Portal: " + portal + L"\n"
+                             L"3. Open File explorer, then DevelopmentFiles, then XStation, then Saves, and upload the zip there.\n"
+                             L"4. Come back here and press X again.\n\n"
+                             L"With a USB drive, XStation looks in XStation\\Saves\\" + games[selected].id + L" on the drive.\n\n"
+                             L"A or B  Close");
+        } else if (confirmOpen && confirmKind == 11) {
+            detailsText.Text(to_hstring(report.game + " crashed last time. Send a crash report?\n\nThis is everything it sends:\n\n"
+                                        "Game: " + report.game + "\nXStation: " + report.version + "\nCrash: " + report.code +
+                                        "\nMemory: " + report.memory + "\nLog:\n" + report.log +
+                                        "\nSaves, folder names and network addresses are left out. Only the maker of XStation can read it.\n\n"
+                                        "A  Send          B  Don't send"));
         } else if (confirmOpen && confirmKind == 5) {
             detailsText.Text(L"XStation " + updateTag + L" is out. You have " + updateMine + L".\n\nWhat's new:\n" + updateNotes +
                              L"\n\nTo update, download the .msix from the release page and install it with Xbox Device Portal "
@@ -1704,9 +1882,8 @@ struct DashApp : ApplicationT<DashApp> {
                              L"\n\nOr scan the code with your phone to open the page there."
                              L"\n\nA  Open the page          B  Later");
         } else if (confirmOpen && confirmKind == 4 && selected < games.size() && importPick < importChoices.size()) {
-            detailsText.Text(L"Import saves for " + games[selected].title + L"?\n\nFrom the USB drive:  XStation\\Saves\\" + games[selected].id +
-                             L"\\" + importChoices[importPick] + L"\n(" + std::to_wstring(importPick + 1) + L" of " +
-                             std::to_wstring(importChoices.size()) + L", newest first" +
+            detailsText.Text(L"Import saves for " + games[selected].title + L"?\n\nFrom " + importChoices[importPick].label + L"\n(" +
+                             std::to_wstring(importPick + 1) + L" of " + std::to_wstring(importChoices.size()) +
                              (importChoices.size() > 1 ? L"; press X for the next one)" : L")") +
                              L"\n\nThe game's current saves are replaced. They are kept first on the Xbox in Titles\\" + games[selected].id +
                              L"\\save-backups, so nothing is lost.\n\nA  Import          B  Cancel");
@@ -1733,6 +1910,14 @@ struct DashApp : ApplicationT<DashApp> {
                              FormatBytes(bytes) + L" on the USB drive. This can't be undone: to convert again you'd need the PKG again." +
                              L"\n\nA  Delete          B  Keep it");
         } else if (confirmOpen && confirmKind == 1 && selected < games.size()) {
+            if (GameEngineId(games[selected].id) == L"CUSA00900")
+                detailsText.Text(L"Choose a frame rate for " + games[selected].title + L"\n\n"
+                                 L"Native renders up to 60 FPS. Adaptive buffering reduces delay during steady play.\n\n"
+                                 L"FSR adds frames between the 30 rendered each second. It uses about 90 MB more memory "
+                                 L"and fast movement can smear.\n\n"
+                                 L"Press up on the D-pad again to return to 30 FPS.\n\n"
+                                 L"X  Native 60          A  FSR 60          B  Cancel");
+            else
             detailsText.Text(L"Turn on 60 FPS with FSR for " + games[selected].title + L"?\n\n"
                              L"FSR frame generation adds a made-up picture between every two of the game's frames, so it "
                              L"looks smoother (about 50\u201360 FPS). It uses about 110 MB more memory, and the Xbox has "
@@ -1814,12 +1999,11 @@ struct DashApp : ApplicationT<DashApp> {
         const bool fpsChoice = HasFpsChoice(g.id);
         fpsButton.Visibility(fpsChoice ? Visibility::Visible : Visibility::Collapsed);
         hintFps.Visibility(fpsChoice ? Visibility::Visible : Visibility::Collapsed);
-        fpsLabel.Text(std::to_wstring(g.fps) + L" FPS" + (g.fsr ? L" (FSR)" : L""));
-        fpsButton.Width(g.fsr ? 150 : 96);
+        ShowFpsChoice(g);
         const bool upscaleChoice = HasFsrUpscale(g.id);
         upscaleButton.Visibility(upscaleChoice ? Visibility::Visible : Visibility::Collapsed);
         hintUpscale.Visibility(upscaleChoice ? Visibility::Visible : Visibility::Collapsed);
-        upscaleLabel.Text(g.upscale ? L"FSR On" : L"FSR Off");
+        upscaleLabel.Text(g.PictureLabel());
 
         std::wstring speed = L"Not tested", status = L"Unknown", statusSub = L"Ready to start";
         for (const auto& t : kTested) {
@@ -2993,11 +3177,90 @@ struct DashApp : ApplicationT<DashApp> {
     // out before the guard could act. Shown once: both files are removed here.
     void ShowLastExit() {
         std::wstring id;
+        { // XStation (2026-12-22): a crash that wasn't memory: a question with a Send button (Tick opens it)
+            std::wifstream last(local + L"\\last-game.txt");
+            std::getline(last, id);
+        }
+        while (!id.empty() && (id.back() == L'\r' || id.back() == L' ')) id.pop_back();
+        if (std::any_of(id.begin(), id.end(), [](wchar_t c) { return !iswalnum(c); })) id.clear();
+        CrashReport::Report found;
+        CrashReport::Kind kind = CrashReport::Kind::None;
+        if (!id.empty()) {
+            std::wstring name = id;
+            for (const auto& g : games) if (g.id == id) name = g.title;
+            const auto v = Windows::ApplicationModel::Package::Current().Id().Version();
+            kind = CrashReport::Read(local + L"\\Titles\\" + id, winrt::to_string(name) + " (" + winrt::to_string(id) + ")",
+                                     std::to_string(v.Major) + "." + std::to_string(v.Minor) + "." + std::to_string(v.Build) + "." + std::to_string(v.Revision), found);
+        }
+        const bool memory = ShowMemoryExit();
+        if (kind == CrashReport::Kind::Memory && !memory) ShowToast(L"The game most likely closed: out of memory", L"The Xbox had no memory left to give it.", 15);
+#ifdef XSTATION_REPORT_CONFIG
+        if (kind == CrashReport::Kind::Crash && !memory) CrashReport::Keep(ReportFile(), found);
+        report = CrashReport::Kept(ReportFile()); // also one that couldn't be sent earlier
+        reportReady = report.Valid();
+#endif
+        UsbLog(L"crash check " + id + L" kind " + std::to_wstring((int)kind) + L" ask " + std::to_wstring(reportReady));
+    }
+
+    CrashReport::Report report;
+    bool reportReady = false;
+    std::atomic<int> reportSent{0}; // 1 sent, 2 failed
+    std::wstring ReportFile() const { return local + L"\\crash-report.txt"; }
+    void DropReport() { DeleteFileW(ReportFile().c_str()); report = {}; }
+
+    void SendReport() {
+        if (!confirmOpen || confirmKind != 11) return;
+        confirmOpen = false;
+        confirmKind = 0;
+        Refresh(false);
+        notice.Text(L"Sending the crash report\u2026");
+        PostReport(report);
+    }
+
+    fire_and_forget PostReport(CrashReport::Report r) {
+#ifdef XSTATION_REPORT_CONFIG
+        auto keep = get_strong();
+        const std::wstring file = ReportFile();
+        co_await resume_background();
+        bool sent = false;
+        std::wstring result, form = ReportConfig::Endpoint;
+#ifndef XSTATION_PUBLIC
+        { std::wifstream other(local + L"\\dev-crash-send.txt"); std::wstring line; if (std::getline(other, line) && !line.empty()) form = line; }
+#endif
+        try {
+            Windows::Web::Http::HttpClient http;
+            Windows::Foundation::Collections::IMap<hstring, hstring> boxes = single_threaded_map<hstring, hstring>();
+            boxes.Insert(ReportConfig::GameField, to_hstring(r.game));
+            boxes.Insert(ReportConfig::VersionField, to_hstring(r.version));
+            boxes.Insert(ReportConfig::CodeField, to_hstring(r.code));
+            boxes.Insert(ReportConfig::MemoryField, to_hstring(r.memory));
+            boxes.Insert(ReportConfig::LogField, to_hstring(r.log));
+            const auto reply = co_await http.PostAsync(Uri(form),
+                                                       Windows::Web::Http::HttpFormUrlEncodedContent(boxes));
+            const std::wstring at(reply.RequestMessage().RequestUri().AbsoluteUri());
+            sent = reply.IsSuccessStatusCode() && at == form;
+            result = std::to_wstring((int)reply.StatusCode());
+        } catch (hresult_error const& e) {
+            result = L"error " + std::to_wstring((int)e.code().value);
+        } catch (...) {
+            result = L"error";
+        }
+        if (sent) DeleteFileW(file.c_str());
+        UsbLog(L"crash report " + result + (sent ? L" sent" : L" kept"));
+        reportSent = sent ? 1 : 2;
+#else
+        (void)r;
+        co_return;
+#endif
+    }
+
+    bool ShowMemoryExit() {
+        std::wstring id;
         { std::wifstream last(local + L"\\last-game.txt"); std::getline(last, id); }
         DeleteFileW((local + L"\\last-game.txt").c_str());
         while (!id.empty() && (id.back() == L'\r' || id.back() == L' ')) id.pop_back();
-        if (id.empty()) return;
-        for (const wchar_t c : id) if (!iswalnum(c)) return;
+        if (id.empty()) return false;
+        for (const wchar_t c : id) if (!iswalnum(c)) return false;
         const std::wstring folder = local + L"\\Titles\\" + id;
         std::wstring name = id;
         for (const auto& g : games) if (g.id == id) name = g.title;
@@ -3012,7 +3275,7 @@ struct DashApp : ApplicationT<DashApp> {
         if (!sure) {
             used = limit = 0;
             std::ifstream csv(folder + L"\\app-memory.csv", std::ios::binary);
-            if (!csv) return;
+            if (!csv) return false;
             csv.seekg(0, std::ios::end);
             const long long size = static_cast<long long>(csv.tellg());
             csv.seekg(size > 8192 ? size - 8192 : 0);
@@ -3026,13 +3289,14 @@ struct DashApp : ApplicationT<DashApp> {
                     break;
                 }
             }
-            if (!limit || used + 100 < limit) return;
+            if (!limit || used + 100 < limit) return false;
         }
         UsbLog(L"last exit " + id + (sure ? L" memory guard " : L" near limit ") + std::to_wstring(used) + L" / " + std::to_wstring(limit));
         ShowToast(sure ? name + L" closed: out of memory" : name + L" most likely closed: out of memory",
                   L"Last time it was using " + std::to_wstring(used) + L" of the Xbox's " + std::to_wstring(limit) +
                       L" MiB game memory limit" + (sure ? L", so XStation closed it before the console would." : L"."),
                   15);
+        return true;
     }
 
     void Move(int direction) {
@@ -3150,7 +3414,7 @@ struct DashApp : ApplicationT<DashApp> {
         Game& g = games[selected];
         if (!HasFpsChoice(g.id)) return;
         if (HasFsrChoice(g.id)) {
-            if (!g.fsr) { confirmKind = 1; confirmOpen = true; Refresh(false); return; } // the warning first
+            if (g.fps == 30) { confirmKind = 1; confirmOpen = true; Refresh(false); return; }
             SetFsr(false);
             return;
         }
@@ -3178,15 +3442,21 @@ struct DashApp : ApplicationT<DashApp> {
         notice.Text(g.title + L" will run at up to " + std::to_wstring(g.fps) + L" FPS.");
     }
 
-    // FSR games: 30 = frame-limit 30 and no frame-gen.txt; 60 (FSR) = frame-limit 30 (the game itself) and frame-gen.txt 1.
-    void SetFsr(bool on) {
+    void ShowFpsChoice(const Game& g) {
+        const bool native = g.fps == 60 && !g.fsr && GameEngineId(g.id) == L"CUSA00900";
+        fpsLabel.Text(native ? std::wstring(L"60 FPS (Native)") :
+                      std::to_wstring(g.fps) + L" FPS" + (g.fsr ? L" (FSR)" : L""));
+        fpsButton.Width(g.fsr || native ? 150 : 96);
+    }
+    void SetFsr(bool on, bool native = false) {
         Game& g = games[selected];
+        if (native && (on || GameEngineId(g.id) != L"CUSA00900")) return;
         const std::wstring folder = local + L"\\Titles\\" + g.id;
         CreateDirectoryW((local + L"\\Titles").c_str(), nullptr);
         CreateDirectoryW(folder.c_str(), nullptr);
         {
             std::ofstream limit(folder + L"\\frame-limit.txt", std::ios::trunc);
-            limit << 30;
+            limit << (native ? 60 : 30);
             if (!limit.flush()) { notice.Text(L"Couldn't save the FPS choice."); return; }
         }
         if (on) {
@@ -3198,32 +3468,34 @@ struct DashApp : ApplicationT<DashApp> {
             return;
         }
         g.fsr = on;
-        g.fps = on ? 60 : 30;
-        fpsLabel.Text(std::to_wstring(g.fps) + L" FPS" + (g.fsr ? L" (FSR)" : L""));
-        fpsButton.Width(g.fsr ? 150 : 96);
-        notice.Text(on ? g.title + L" will use FSR: about 60 FPS on screen, the game itself at about 30."
+        g.fps = on || native ? 60 : 30;
+        ShowFpsChoice(g);
+        notice.Text(native ? g.title + L" will render up to 60 FPS without frame generation."
+                  : on ? g.title + L" will use FSR frame generation at 30 rendered FPS."
                        : g.title + L" will run at 30 FPS.");
     }
 
-    // FSR upscaling (HasFsrUpscale games): fsr-upscale.txt = 1 or 0; the host reads it when the game starts.
+    // Bloodborne scene presets are independent of the frame-rate setting.
     void ToggleUpscale() {
         if (tab != 0 || detailsOpen || confirmOpen || deleting || launching || games.empty()) return;
         Game& g = games[selected];
         if (!HasFsrUpscale(g.id)) return;
-        const bool on = !g.upscale;
+        const bool next720 = !g.upscale && !g.scene720;
+        const bool nextFsr = g.scene720;
         const std::wstring folder = local + L"\\Titles\\" + g.id;
         CreateDirectoryW((local + L"\\Titles").c_str(), nullptr);
         CreateDirectoryW(folder.c_str(), nullptr);
-        // 2026-11-10 (user): 540p is the default, FSR an option. The game patch draws 960x540 whatever the scene setting ("720p" only added a white streak), so scene stays 540p.
         std::ofstream file(folder + L"\\fsr-upscale.txt", std::ios::trunc);
-        file << (on ? 1 : 0);
         std::ofstream scene(folder + L"\\scene-resolution.txt", std::ios::trunc);
-        scene << "540p";
-        if (!file.flush() || !scene.flush()) { notice.Text(L"Couldn't save the FSR choice."); return; }
-        g.upscale = on;
-        upscaleLabel.Text(on ? L"FSR On" : L"FSR Off");
-        notice.Text(on ? L"FSR on: the game's 960x540 picture is upscaled by FSR to 1920x1080. Sharper, about 300-600 MB more memory."
-                       : L"FSR off: the game's own 960x540 picture. Softer, and about 300-600 MB less memory.");
+        file << (nextFsr ? 1 : 0);
+        scene << (next720 ? "720p" : "540p");
+        if (!file.flush() || !scene.flush()) { notice.Text(L"Couldn't save the resolution."); return; }
+        g.upscale = nextFsr;
+        g.scene720 = next720;
+        upscaleLabel.Text(g.PictureLabel());
+        notice.Text(next720 ? L"720p renders at 1280 × 720. Higher memory use may affect performance."
+                    : nextFsr ? L"FSR upscales the 540p scene to 1080p."
+                              : L"540p uses less memory and favors performance.");
     }
 
     // XStation (2026-11-13): the engine's FPS and CPU box on or off, every game (in Details, Y, with Menu): cpu-counter.txt = 1 or 0; the host
@@ -3245,50 +3517,113 @@ struct DashApp : ApplicationT<DashApp> {
     }
 
     // XStation (2026-11-15): View in Details copies the game's saves to <USB>\XStation\Saves\<id>\<date time>.
-    fire_and_forget ExportSaves() {
-        if (tab != 0 || !detailsOpen || confirmOpen || deleting || launching || savesBusy || games.empty()) co_return;
+    fire_and_forget ExportSaves(bool toConsole = false) {
+        if (tab != 0 || !detailsOpen || (confirmOpen && !toConsole) || deleting || launching || savesBusy || games.empty()) co_return;
         auto keep = get_strong();
         const Game g = games[selected];
         const std::wstring from = SaveFolder(local, g.id);
         if (!IsFolderFromApp(from)) { notice.Text(g.title + L" has no saves yet."); co_return; }
         savesBusy = true;
-        notice.Text(L"Exporting " + g.title + L" saves to the USB drive…");
         std::wstring root;
-        try {
-            auto drives = co_await KnownFolders::RemovableDevices().GetFoldersAsync();
-            for (auto const& drive : drives) { root = drive.Path().c_str(); break; }
-        } catch (...) {}
-        while (!root.empty() && root.back() == L'\\') root.pop_back();
-        if (root.empty()) { savesBusy = false; notice.Text(L"No USB drive found. Plug one in and try again."); co_return; }
-        const auto dispatcher = Window::Current().Dispatcher();
-        std::thread([this, keep, dispatcher, g, from, root] {
-            const std::wstring game = root + L"\\XStation\\Saves\\" + g.id, stamp = SaveStamp(), to = game + L"\\" + stamp;
-            CreateDirectoryFromAppW((root + L"\\XStation").c_str(), nullptr);
-            CreateDirectoryFromAppW((root + L"\\XStation\\Saves").c_str(), nullptr);
-            CreateDirectoryFromAppW(game.c_str(), nullptr);
-            uint64_t files = 0, bytes = 0;
-            std::wstring error;
-            bool ok = CreateDirectoryFromAppW(to.c_str(), nullptr) != 0;
-            if (!ok) error = L"make folder " + to + L" (error " + std::to_wstring(GetLastError()) + L")";
-            if (ok) ok = CopyTreeFromApp(from, to + L"\\savedata", files, bytes, error);
-            if (ok) {
-                std::ofstream info(to + L"\\info.txt", std::ios::trunc | std::ios::binary);
-                info << ToUtf8(g.title) << "\r\n" << ToUtf8(g.id) << "\r\n" << files << " files, " << bytes << " bytes\r\n"
-                     << "from " << ToUtf8(from.substr(local.size())) << "\r\n";
-                ok = bool(info.flush());
-                if (!ok) error = L"write info.txt";
-            }
-            // 2026-11-15: a failed export leaves nothing behind (0.1.2.2 left an empty date folder per try).
-            if (!ok) { DeleteTreeFromApp(to); RemoveDirectoryFromAppW(game.c_str()); }
-            UsbLog(L"save export " + g.id + L" -> " + to + (ok ? L" ok " : L" FAILED ") + std::to_wstring(files) + L" files" +
-                   (error.empty() ? L"" : L": " + error));
-            dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal, [this, keep, g, stamp, files, bytes, ok, error] {
+        if (!toConsole) {
+            notice.Text(L"Exporting " + g.title + L" saves to the USB drive…");
+            try {
+                auto drives = co_await KnownFolders::RemovableDevices().GetFoldersAsync();
+                for (auto const& drive : drives) { root = drive.Path().c_str(); break; }
+            } catch (...) {}
+            while (!root.empty() && root.back() == L'\\') root.pop_back();
+            if (root.empty()) {
                 savesBusy = false;
-                SaveStatus(ok ? L"Exported " + std::to_wstring(files) + L" save files (" + FormatBytes(bytes) + L") to the USB drive: XStation\\Saves\\" +
-                                    g.id + L"\\" + stamp
-                              : L"Couldn't export the saves to the USB drive: " + error + L". Your saves on the Xbox weren't changed.", ok);
+                UsbLog(L"save export " + g.id + L": no USB drive, asking to save on the console");
+                notice.Text(L"");
+                confirmKind = 8;
+                confirmOpen = true;
+                Refresh(false);
+                co_return;
+            }
+        } else {
+            notice.Text(L"Saving " + g.title + L" saves on this console…");
+        }
+        const std::wstring address = toConsole ? LocalIpv4() : L"";
+        const auto dispatcher = Window::Current().Dispatcher();
+        std::thread([this, keep, dispatcher, g, from, root, toConsole, address] {
+            const std::wstring stamp = SaveStamp();
+            uint64_t files = 0, bytes = 0;
+            std::wstring error, where;
+            bool ok = false;
+            auto infoText = [&] {
+                return ToUtf8(g.title) + "\r\n" + ToUtf8(g.id) + "\r\n" + std::to_string(files) + " files, " + std::to_string(bytes) +
+                       " bytes\r\nfrom " + ToUtf8(from.substr(local.size())) + "\r\n";
+            };
+            if (!toConsole) {
+                const std::wstring game = root + L"\\XStation\\Saves\\" + g.id, to = game + L"\\" + stamp;
+                where = L"XStation\\Saves\\" + g.id + L"\\" + stamp;
+                CreateDirectoryFromAppW((root + L"\\XStation").c_str(), nullptr);
+                CreateDirectoryFromAppW((root + L"\\XStation\\Saves").c_str(), nullptr);
+                CreateDirectoryFromAppW(game.c_str(), nullptr);
+                ok = CreateDirectoryFromAppW(to.c_str(), nullptr) != 0;
+                if (!ok) error = L"make folder " + to + L" (error " + std::to_wstring(GetLastError()) + L")";
+                if (ok) ok = CopyTreeFromApp(from, to + L"\\savedata", files, bytes, error);
+                if (ok) {
+                    std::ofstream info(to + L"\\info.txt", std::ios::trunc | std::ios::binary);
+                    info << infoText();
+                    ok = bool(info.flush());
+                    if (!ok) error = L"write info.txt";
+                }
+                if (!ok) { DeleteTreeFromApp(to); RemoveDirectoryFromAppW(game.c_str()); }
+            } else {
+                const std::wstring saves = dataRoot + L"\\Saves", name = g.id + L" " + stamp + L".zip", zipPath = saves + L"\\" + name;
+                where = name;
+                CreateDirectoryFromAppW(saves.c_str(), nullptr);
+                mz_zip_archive zip{};
+                ok = mz_zip_writer_init_heap(&zip, 0, 1 << 20) != 0;
+                if (!ok) error = L"start the zip";
+                if (ok) ok = AddTreeToZip(zip, from, "savedata/", files, bytes, error);
+                if (ok && !files) { ok = false; error = L"no save files found"; }
+                if (ok) {
+                    const std::string text = infoText();
+                    ok = mz_zip_writer_add_mem(&zip, "info.txt", text.data(), text.size(), MZ_DEFAULT_COMPRESSION) != 0;
+                    if (!ok) error = L"add info.txt";
+                }
+                void* buffer = nullptr;
+                size_t size = 0;
+                if (ok) { ok = mz_zip_writer_finalize_heap_archive(&zip, &buffer, &size) != 0; if (!ok) error = L"finish the zip"; }
+                if (ok) {
+                    HANDLE out = CreateFileFromAppW(zipPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    DWORD put = 0;
+                    ok = out != INVALID_HANDLE_VALUE && WriteFile(out, buffer, DWORD(size), &put, nullptr) && put == size && FlushFileBuffers(out);
+                    if (!ok) error = L"write " + zipPath + L" (error " + std::to_wstring(GetLastError()) + L")";
+                    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
+                    if (!ok) DeleteFileFromAppW(zipPath.c_str());
+                }
+                mz_zip_writer_end(&zip);  // frees the heap archive too
+            }
+            UsbLog(L"save export " + g.id + (toConsole ? L" (console) -> " : L" -> ") + where + (ok ? L" ok " : L" FAILED ") + std::to_wstring(files) +
+                   L" files" + (error.empty() ? L"" : L": " + error));
+            dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal, [this, keep, g, where, files, bytes, ok, error, toConsole, address] {
+                savesBusy = false;
+                if (toConsole && ok) {
+                    savesSavedName = where;
+                    savesSavedAddress = address;
+                    SaveStatus(L"Saved " + std::to_wstring(files) + L" save files (" + FormatBytes(bytes) + L") on this console: " + where, true);
+                    confirmKind = 9;
+                    confirmOpen = true;
+                    Refresh(false);
+                    return;
+                }
+                SaveStatus(ok ? L"Exported " + std::to_wstring(files) + L" save files (" + FormatBytes(bytes) + L") to the USB drive: " + where
+                              : (toConsole ? L"Couldn't save the saves on this console: " : L"Couldn't export the saves to the USB drive: ") + error +
+                                    L". Your saves on the Xbox weren't changed.", ok);
             });
         }).detach();
+    }
+
+    void ConfirmSavesToConsole() {
+        if (!confirmOpen || confirmKind != 8) return;
+        confirmOpen = false;
+        confirmKind = 0;
+        Refresh(false);
+        ExportSaves(true);
     }
 
     fire_and_forget ExportLogs(bool toConsole = false) {
@@ -3461,37 +3796,90 @@ struct DashApp : ApplicationT<DashApp> {
         auto keep = get_strong();
         const Game g = games[selected];
         savesBusy = true;
-        notice.Text(L"Looking for saved exports on the USB drive…");
+        notice.Text(L"Looking for exported saves…");
         std::wstring root;
         try {
             auto drives = co_await KnownFolders::RemovableDevices().GetFoldersAsync();
             for (auto const& drive : drives) { root = drive.Path().c_str(); break; }
         } catch (...) {}
         while (!root.empty() && root.back() == L'\\') root.pop_back();
-        savesBusy = false;
-        if (root.empty()) { notice.Text(L"No USB drive found. Plug in the drive with the exported saves and try again."); co_return; }
-        std::vector<std::wstring> found;
-        const std::wstring game = root + L"\\XStation\\Saves\\" + g.id;
-        WIN32_FIND_DATAW f;
-        HANDLE h = FindFirstFileExFromAppW((game + L"\\*").c_str(), FindExInfoBasic, &f, FindExSearchNameMatch, nullptr, 0);
-        if (h != INVALID_HANDLE_VALUE) {
+        const std::wstring consoleSaves = dataRoot + L"\\Saves";
+        apartment_context ui;
+        co_await resume_background();
+        std::vector<ImportChoice> found;
+        auto exportFolders = [&](const std::wstring& game, const std::wstring& label) {  // <game>\<date time>\savedata, newest first
+            std::vector<std::wstring> names;
+            WIN32_FIND_DATAW f;
+            HANDLE h = FindFirstFileExFromAppW((game + L"\\*").c_str(), FindExInfoBasic, &f, FindExSearchNameMatch, nullptr, 0);
+            if (h == INVALID_HANDLE_VALUE) return;
             do {
                 const std::wstring name = f.cFileName;
                 if (name != L"." && name != L".." && (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && IsFolderFromApp(game + L"\\" + name + L"\\savedata"))
-                    found.push_back(name);
+                    names.push_back(name);
             } while (FindNextFileW(h, &f));
             FindClose(h);
+            std::sort(names.begin(), names.end(), std::greater<>());  // the names are dates
+            for (const auto& name : names) found.push_back({label + name, game + L"\\" + name + L"\\savedata", "", false});
+        };
+        if (!root.empty()) exportFolders(root + L"\\XStation\\Saves\\" + g.id, L"the USB drive:  XStation\\Saves\\" + g.id + L"\\");
+        {
+            std::vector<std::pair<uint64_t, ImportChoice>> zips;
+            WIN32_FIND_DATAW f;
+            HANDLE h = FindFirstFileExFromAppW((consoleSaves + L"\\*").c_str(), FindExInfoBasic, &f, FindExSearchNameMatch, nullptr, 0);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    const std::wstring name = f.cFileName;
+                    if (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    std::wstring lower = name;
+                    for (auto& c : lower) c = towlower(c);
+                    if (lower.size() < 4 || lower.compare(lower.size() - 4, 4, L".zip") != 0) continue;
+                    const std::wstring path = consoleSaves + L"\\" + name;
+                    std::vector<uint8_t> data;
+                    mz_zip_archive zip{};
+                    std::wstring error;
+                    if (!OpenZipThroughApp(path, data, zip, error)) { UsbLog(L"save import " + g.id + L": skipped " + name + L" (" + error + L")"); continue; }
+                    std::string prefix;
+                    bool forGame = false;
+                    const bool saves = SaveZipPrefix(zip, g.id, prefix, forGame);
+                    mz_zip_reader_end(&zip);
+                    std::wstring upperName = name, upperId = g.id;
+                    for (auto& c : upperName) c = towupper(c);
+                    for (auto& c : upperId) c = towupper(c);
+                    if (upperName.rfind(upperId, 0) == 0) forGame = true;
+                    if (!saves) { UsbLog(L"save import " + g.id + L": skipped " + name + L" (no save files in it)"); continue; }
+                    if (!forGame) continue;  // another game's saves
+                    const uint64_t when = (uint64_t(f.ftLastWriteTime.dwHighDateTime) << 32) | f.ftLastWriteTime.dwLowDateTime;
+                    zips.push_back({when, ImportChoice{L"this Xbox:  DevelopmentFiles\\XStation\\Saves\\" + name, path, prefix, true}});
+                } while (FindNextFileW(h, &f));
+                FindClose(h);
+            }
+            std::sort(zips.begin(), zips.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+            for (auto& z : zips) found.push_back(std::move(z.second));
         }
-        if (found.empty()) { notice.Text(L"No exported saves for " + g.title + L" on the USB drive (looked in XStation\\Saves\\" + g.id + L")."); co_return; }
-        std::sort(found.begin(), found.end(), std::greater<>()); // the names are dates: newest first
+        exportFolders(consoleSaves + L"\\" + g.id, L"this Xbox:  DevelopmentFiles\\XStation\\Saves\\" + g.id + L"\\");
+        co_await ui;
+        savesBusy = false;
         if (!detailsOpen || confirmOpen || selected >= games.size() || games[selected].id != g.id) co_return;
+        notice.Text(L"");
+        if (found.empty()) {
+            devSavesAutoImport = false;
+            savesSavedAddress = LocalIpv4();
+            confirmKind = 10;
+            confirmOpen = true;
+            Refresh(false);
+            co_return;
+        }
         importChoices = found;
         importPick = 0;
-        importRoot = root;
+        if (devSavesAutoImport) {  // dev-saves-console.txt "<id> import": the newest console zip
+            for (size_t i = 0; i < importChoices.size(); ++i) if (importChoices[i].zip) { importPick = i; break; }
+        }
+        const bool autoImport = devSavesAutoImport;
+        devSavesAutoImport = false;
         confirmKind = 4;
         confirmOpen = true;
-        notice.Text(L"");
         Refresh(false);
+        if (autoImport) ConfirmImport();  // dev switch only: as A
     }
 
     void NextImport() {
@@ -3505,41 +3893,61 @@ struct DashApp : ApplicationT<DashApp> {
         confirmOpen = false;
         confirmKind = 0;
         const Game g = games[selected];
-        const std::wstring from = importRoot + L"\\XStation\\Saves\\" + g.id + L"\\" + importChoices[importPick] + L"\\savedata",
-                           choice = importChoices[importPick];
+        const ImportChoice choice = importChoices[importPick];
         savesBusy = true;
-        notice.Text(L"Importing " + g.title + L" saves from the USB drive…");
+        notice.Text(L"Importing " + g.title + L" saves…");
         Refresh(false);
         const auto dispatcher = Window::Current().Dispatcher();
-        std::thread([this, keep = get_strong(), dispatcher, g, from, choice] {
-            const std::wstring to = SaveFolder(local, g.id), title = local + L"\\Titles\\" + g.id;
-            const std::wstring backups = title + L"\\save-backups", backup = backups + L"\\" + SaveStamp();
-            std::wstring error;
+        std::thread([this, keep = get_strong(), dispatcher, g, choice] {
+            const std::wstring to = SaveFolder(local, g.id), title = local + L"\\Titles\\" + g.id, stamp = SaveStamp();
+            const std::wstring backups = title + L"\\save-backups", backup = backups + L"\\" + stamp;
+            const std::wstring staging = to.substr(0, to.find_last_of(L'\\')) + L"\\savedata-import";
+            std::wstring error, step;
             bool moved = false;
             uint64_t files = 0, bytes = 0;
             CreateDirectoryFromAppW((local + L"\\Titles").c_str(), nullptr);
             CreateDirectoryFromAppW(title.c_str(), nullptr);
             CreateDirectoryFromAppW(to.substr(0, to.find_last_of(L'\\')).c_str(), nullptr); // the engine's user folder
-            if (!IsFolderFromApp(from)) error = L"The export isn't on the USB drive any more.";
+            if (choice.zip) {
+                DeleteTreeFromApp(staging);  // a leftover from an import that was cut off
+                std::vector<uint8_t> data;
+                mz_zip_archive zip{};
+                if (!OpenZipThroughApp(choice.source, data, zip, step)) error = L"Couldn't open the zip (" + step + L"), so nothing was changed.";
+                else {
+                    if (!ExtractSaveZip(zip, choice.zipPrefix, staging, files, bytes, step)) error = L"Couldn't unpack the zip (" + step + L"), so nothing was changed.";
+                    mz_zip_reader_end(&zip);
+                }
+            } else if (!IsFolderFromApp(choice.source)) {
+                error = L"The export isn't there any more.";
+            }
             if (error.empty() && IsFolderFromApp(to)) {
                 CreateDirectoryFromAppW(backups.c_str(), nullptr);
                 CreateDirectoryFromAppW(backup.c_str(), nullptr);
                 if (MoveFileFromAppW(to.c_str(), (backup + L"\\savedata").c_str())) moved = true;
                 else error = L"Couldn't set the current saves aside, so nothing was changed.";
             }
-            std::wstring step;
-            if (error.empty() && !CopyTreeFromApp(from, to, files, bytes, step)) {
-                DeleteTreeFromApp(to); // only the partial copy just made
-                if (moved && MoveFileFromAppW((backup + L"\\savedata").c_str(), to.c_str())) moved = false;
-                error = L"The copy failed (" + step + L"). " + (moved ? L"Your previous saves are in Titles\\" + g.id + L"\\save-backups."
-                                                                      : L"Your previous saves were put back.");
+            if (error.empty()) {
+                bool ok;
+                if (choice.zip) {
+                    ok = MoveFileFromAppW(staging.c_str(), to.c_str()) != 0;
+                    if (!ok) step = L"move the unpacked saves in (error " + std::to_wstring(GetLastError()) + L")";
+                } else {
+                    ok = CopyTreeFromApp(choice.source, to, files, bytes, step);
+                    if (!ok) DeleteTreeFromApp(to); // only the partial copy just made
+                }
+                if (!ok) {
+                    if (moved && MoveFileFromAppW((backup + L"\\savedata").c_str(), to.c_str())) moved = false;
+                    error = L"The import failed (" + step + L"). " + (moved ? L"Your previous saves are in Titles\\" + g.id + L"\\save-backups."
+                                                                            : L"Your previous saves were put back.");
+                }
             }
-            UsbLog(L"save import " + g.id + L" <- " + from + (error.empty() ? L" ok " : L" FAILED ") + std::to_wstring(files) + L" files" +
-                   (moved ? L", previous in " + backup : L""));
+            if (choice.zip) DeleteTreeFromApp(staging);  // gone already after a good import
+            UsbLog(L"save import " + g.id + L" <- " + choice.source + (error.empty() ? L" ok " : L" FAILED ") + std::to_wstring(files) + L" files" +
+                   (moved ? L", previous in " + backup : L"") + (error.empty() ? L"" : L": " + error));
             dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal, [this, keep, g, choice, files, moved, error] {
                 savesBusy = false;
                 SaveStatus(!error.empty() ? error
-                                          : L"Imported " + std::to_wstring(files) + L" save files for " + g.title + L" from " + choice + L"." +
+                                          : L"Imported " + std::to_wstring(files) + L" save files for " + g.title + L" from " + choice.label + L"." +
                                                 (moved ? L" The previous saves are kept in Titles\\" + g.id + L"\\save-backups." : L""),
                            error.empty());
                 Refresh(false);
@@ -3666,12 +4074,13 @@ struct DashApp : ApplicationT<DashApp> {
         }
     }
 
-    void ConfirmFsr() {
+    void ConfirmFsr(bool native = false) {
         if (!confirmOpen || confirmKind != 1 || selected >= games.size()) return;
+        if (native && GameEngineId(games[selected].id) != L"CUSA00900") return;
         confirmOpen = false;
         confirmKind = 0;
         Refresh(false);
-        SetFsr(true);
+        SetFsr(!native, native);
     }
 
     void Back() {
@@ -3679,7 +4088,8 @@ struct DashApp : ApplicationT<DashApp> {
         if (confirmOpen) {
             if (confirmKind == 5) UpdateSeen();
             confirmOpen = false;
-            if (confirmKind == 4 || confirmKind == 5 || confirmKind == 6 || confirmKind == 7) confirmKind = 0;
+            if (confirmKind == 11) DropReport();
+            if (confirmKind >= 4 && confirmKind <= 11) confirmKind = 0;
             Refresh(false);
             return;
         }
@@ -3774,6 +4184,20 @@ struct DashApp : ApplicationT<DashApp> {
             wifiWasActive = t.active;
         }
 
+        if (reportReady && tab == 0 && !confirmOpen && !detailsOpen && !launching && !deleting && !toastShown) {
+            reportReady = false;
+            confirmKind = 11;
+            confirmOpen = true;
+            Refresh(false);
+#ifndef XSTATION_PUBLIC
+            if (Exists(local + L"\\dev-crash-send.txt")) SendReport(); // test switch: presses Send
+#endif
+        }
+        if (const int result = reportSent.exchange(0)) {
+            notice.Text(L"");
+            if (result == 1) ShowToast(L"Crash report sent", L"Thank you. It helps fix the crash.", 6);
+            else ShowToast(L"Couldn't send the crash report", L"Check the internet connection. XStation will ask again next time.", 10);
+        }
         if (updateReady && tab == 0 && !confirmOpen && !detailsOpen && !launching && !deleting && !toastShown) {
             updateReady = false;
             confirmKind = 5;
@@ -3801,7 +4225,11 @@ struct DashApp : ApplicationT<DashApp> {
                 notice.Text(L"Deleting " + deletingTitle + L"\u2026  " + std::to_wstring(deletedFiles.load()) + L" files");
             }
         }
-        if ((devPlay || devDelete || devLogs) && devWait && !--devWait) {
+        if ((devPlay || devDelete || devLogs || devSaves) && devWait && !--devWait) {
+            if (devSaves) {  // dev-saves-console.txt
+                devSaves = false; tab = 0; detailsOpen = true; Refresh();
+                if (devSavesImport) { devSavesAutoImport = true; AskImport(); } else ExportSaves(true);
+            }
             if (devLogs) { devLogs = false; tab = 0; detailsOpen = true; Refresh(); ExportLogs(devLogsConsole); } // dev-export-logs.txt (+ dev-logs-console.txt)
             if (devPlay) { devPlay = false; tab = 0; Refresh(); Play(); }
             if (devDelete) { devDelete = false; AskDelete(); ConfirmDelete(); }
@@ -3817,9 +4245,10 @@ struct DashApp : ApplicationT<DashApp> {
         const uint32_t pressed = buttons & ~padPrevious;
         padPrevious = buttons;
         auto on = [&](GamepadButtons b) { return (pressed & static_cast<uint32_t>(b)) != 0; };
-        if (on(GamepadButtons::A)) { if (confirmOpen) { if (confirmKind == 7) Back(); else if (confirmKind == 6) ConfirmLogsToConsole(); else if (confirmKind == 5) OpenUpdate(); else if (confirmKind == 4) ConfirmImport(); else if (confirmKind == 1) ConfirmFsr(); else if (confirmKind == 2) DeleteConvertedPkgs(); else if (confirmKind == 3) ConfirmUseUp(); else ConfirmDelete(); } else if (tab == 1) CopyUsbSelected(); else Play(); }
+        if (on(GamepadButtons::A)) { if (confirmOpen) { if (confirmKind == 7 || confirmKind == 9 || confirmKind == 10) Back(); else if (confirmKind == 8) ConfirmSavesToConsole(); else if (confirmKind == 6) ConfirmLogsToConsole(); else if (confirmKind == 11) SendReport(); else if (confirmKind == 5) OpenUpdate(); else if (confirmKind == 4) ConfirmImport(); else if (confirmKind == 1) ConfirmFsr(); else if (confirmKind == 2) DeleteConvertedPkgs(); else if (confirmKind == 3) ConfirmUseUp(); else ConfirmDelete(); } else if (tab == 1) CopyUsbSelected(); else Play(); }
         if (on(GamepadButtons::X)) {
             if (tab == 1) { if (!confirmOpen) ScanUsb(); }
+            else if (confirmOpen && confirmKind == 1) ConfirmFsr(true);
             else if (confirmOpen && confirmKind == 4) NextImport();
             else if (detailsOpen) AskImport();
             else AskDelete();
@@ -3868,6 +4297,7 @@ struct DashApp : ApplicationT<DashApp> {
         }
         CreateDirectoryW((dataRoot + L"\\Games").c_str(), nullptr);
         CreateDirectoryW((dataRoot + L"\\Import").c_str(), nullptr);
+        CreateDirectoryW((dataRoot + L"\\Saves").c_str(), nullptr);  // 2026-12-01: save zips moved with Device Portal
         Build();
         if (gamesDriveMissing) notice.Text(L"XStation can't write to D:\\DevelopmentFiles, so it can't store games right now.");
         if (RunsAsApp()) notice.Text(kSetAsGame);
@@ -3887,6 +4317,16 @@ struct DashApp : ApplicationT<DashApp> {
         const std::wstring devLogsFile = dataRoot + L"\\dev-export-logs.txt"; // 2026-11-18: <title id>: Details + copy its logs to USB
         // 2026-11-30: with dev-logs-console.txt too, the logs go to the console zip (as A on "No USB drive found").
         if (Exists(dataRoot + L"\\dev-logs-console.txt")) { devLogsConsole = true; DeleteFileW((dataRoot + L"\\dev-logs-console.txt").c_str()); }
+        {  // 2026-12-01: dev-saves-console.txt "<id> export" (zip on the console) or "<id> import" (the newest console zip)
+            std::wifstream dev(dataRoot + L"\\dev-saves-console.txt");
+            std::wstring wanted, action;
+            if (dev >> wanted >> action) {
+                dev.close();
+                DeleteFileW((dataRoot + L"\\dev-saves-console.txt").c_str());
+                for (size_t i = 0; i < games.size(); ++i)
+                    if (games[i].id == wanted) { selected = i; devSaves = true; devSavesImport = action == L"import"; devWait = 90; }
+            }
+        }
         for (const auto& [file, flag] : {std::pair<std::wstring, bool*>{devPlayFile, &devPlay}, std::pair<std::wstring, bool*>{devDeleteFile, &devDelete},
                                          std::pair<std::wstring, bool*>{devLogsFile, &devLogs}}) {
             std::wifstream dev(file);
@@ -4005,8 +4445,8 @@ struct DashApp : ApplicationT<DashApp> {
             case VK::Down:
                 if (!games.empty() && selected < games.size() && HasFsrUpscale(games[selected].id)) ToggleUpscale(); else ToggleFps();
                 break;
-            case VK::Enter: if (confirmOpen) { if (confirmKind == 7) Back(); else if (confirmKind == 6) ConfirmLogsToConsole(); else if (confirmKind == 5) OpenUpdate(); else if (confirmKind == 4) ConfirmImport(); else if (confirmKind == 1) ConfirmFsr(); else if (confirmKind == 2) DeleteConvertedPkgs(); else if (confirmKind == 3) ConfirmUseUp(); else ConfirmDelete(); } else if (tab == 1) CopyUsbSelected(); else Play(); break;
-            case VK::X: if (tab == 1) { if (!confirmOpen) ScanUsb(); } else AskDelete(); break;
+            case VK::Enter: if (confirmOpen) { if (confirmKind == 7 || confirmKind == 9 || confirmKind == 10) Back(); else if (confirmKind == 8) ConfirmSavesToConsole(); else if (confirmKind == 6) ConfirmLogsToConsole(); else if (confirmKind == 11) SendReport(); else if (confirmKind == 5) OpenUpdate(); else if (confirmKind == 4) ConfirmImport(); else if (confirmKind == 1) ConfirmFsr(); else if (confirmKind == 2) DeleteConvertedPkgs(); else if (confirmKind == 3) ConfirmUseUp(); else ConfirmDelete(); } else if (tab == 1) CopyUsbSelected(); else Play(); break;
+            case VK::X: if (tab == 1) { if (!confirmOpen) ScanUsb(); } else if (confirmOpen && confirmKind == 1) ConfirmFsr(true); else AskDelete(); break;
             case VK::Delete: AskDelete(); break;
             case VK::C: ToggleCpu(); break;
             case VK::S: ExportSaves(); break;

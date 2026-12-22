@@ -1,3 +1,4 @@
+#include "trace478.h"
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -384,6 +385,7 @@ s32 PS4_SYSV_ABI sceVideoOutGetDeviceCapabilityInfo(
 }
 
 s32 PS4_SYSV_ABI sceVideoOutWaitVblank(s32 handle) {
+    Route478::Scope vs478(Route478::Vblank,0,100);
     auto* port = driver->GetPort(handle);
     if (!port) {
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;

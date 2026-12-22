@@ -10,6 +10,8 @@
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+#include "queue429.h"
+#include "pace430.h"
 
 namespace Vulkan {
 
@@ -128,7 +130,14 @@ bool Swapchain::AcquireNextImage() {
 }
 
 bool Swapchain::Present() {
+    // 0.1.4.430: the driver signals this fence once the frame is in the screen buffer.
+    const vk::Fence fence430 = Pace430::Begin(instance.GetDevice());
+    const vk::SwapchainPresentFenceInfoKHR fence_info430 = {
+        .swapchainCount = 1,
+        .pFences = &fence430,
+    };
     const vk::PresentInfoKHR present_info = {
+        .pNext = fence430 ? &fence_info430 : nullptr,
         .waitSemaphoreCount = 1,
         .pWaitSemaphores = &present_ready[image_index],
         .swapchainCount = 1,
@@ -137,6 +146,7 @@ bool Swapchain::Present() {
     };
 
     auto result = instance.GetPresentQueue().presentKHR(present_info);
+    Pace430::End(result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR);
     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
         needs_recreation = true;
     } else {
@@ -211,6 +221,17 @@ void Swapchain::FindPresentMode() {
         present_mode = vk::PresentModeKHR::eMailbox;
     }
 
+    const auto asked429 = present_mode;
+    if (const int forced = Queue429::Present(); forced == 'm') {
+        present_mode = vk::PresentModeKHR::eMailbox;
+    } else if (forced == 'i') {
+        present_mode = vk::PresentModeKHR::eImmediate;
+    } else if (forced == 'f') {
+        present_mode = vk::PresentModeKHR::eFifo;
+    }
+    std::printf("XsPresent429 setting=%s asked=%s use=%s supported=%d of %zu\n", requested_mode.c_str(),
+                vk::to_string(asked429).c_str(), vk::to_string(present_mode).c_str(),
+                int(std::ranges::find(modes, present_mode) != modes.cend()), modes.size());
     if (std::ranges::find(modes, present_mode) == modes.cend()) {
         // FIFO is guaranteed to be supported by the Vulkan spec.
         constexpr auto fallback = vk::PresentModeKHR::eFifo;

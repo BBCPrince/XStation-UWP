@@ -41,9 +41,70 @@ static int32_t orbis_error(int e) {
     }
     return (int32_t)(UINT32_C(0x80020000) | code);
 }
+/* Keep a small reserve of unused objects for guest signal construction.
+ * Hand out each actual host object once. Destroy it normally after use.
+ * No live object is copied, shared between owners, or reset in place. */
+typedef struct { pthread_cond_t native; } GuestCond;
+enum { SYNC_RESERVE = 32 };
+static void *reserve_attr[SYNC_RESERVE], *reserve_recursive[SYNC_RESERVE], *reserve_cond[SYNC_RESERVE];
+static void *sync_fallback(void **pool, const char *stage, int e, void *slot) {
+    void *p=NULL;
+    if(pool && (e==ENOMEM || e==EAGAIN)) {
+        for(unsigned i=0;i<SYNC_RESERVE && !p;++i)
+            p=__atomic_exchange_n(&pool[i],NULL,__ATOMIC_ACQ_REL);
+    }
+    static unsigned failures;
+    unsigned n=__atomic_add_fetch(&failures,1,__ATOMIC_RELAXED);
+    if(n<=64 || !p) {
+        fprintf(stderr,"XsSync466 stage=%s slot=%p errno=%d reserve=%d failures=%u\n",stage,slot,e,p!=NULL,n);
+        fflush(stderr);
+    }
+    return p;
+}
+static int new_mutex(GuestMutex **out,int type,const char **stage) {
+    *stage="mutex-heap";
+    GuestMutex *m=malloc(sizeof(*m));
+    if(!m)return ENOMEM;
+    pthread_mutexattr_t a;
+    *stage="mutex-attr";
+    int e=pthread_mutexattr_init(&a);
+    if(!e){
+        int t=type==2 ? PTHREAD_MUTEX_RECURSIVE : type==3 ? PTHREAD_MUTEX_NORMAL : PTHREAD_MUTEX_ERRORCHECK;
+        *stage="mutex-type";
+        e=pthread_mutexattr_settype(&a,t);
+        if(!e){*stage="mutex-init";e=pthread_mutex_init(&m->native,&a);}
+        pthread_mutexattr_destroy(&a);
+    }
+    if(e){free(m);return e;}
+    *out=m;return 0;
+}
+static int new_cond(GuestCond **out,const char **stage) {
+    *stage="cond-heap";
+    GuestCond *c=malloc(sizeof(*c));
+    if(!c)return ENOMEM;
+    *stage="cond-init";
+    int e=pthread_cond_init(&c->native,NULL);
+    if(e){free(c);return e;}
+    *out=c;return 0;
+}
+/* Called once at UWP initialization, before guest threads start. */
+void runtime_sync_reserve(void) {
+    unsigned attrs=0,mutexes=0,cv=0;
+    for(unsigned i=0;i<SYNC_RESERVE;i++){
+        const char *stage;
+        GuestMutex *m=NULL;
+        GuestCond *c=NULL;
+        reserve_attr[i]=malloc(sizeof(GuestAttr));
+        if(reserve_attr[i])++attrs;
+        if(!new_mutex(&m,2,&stage)){reserve_recursive[i]=m;++mutexes;}
+        if(!new_cond(&c,&stage)){reserve_cond[i]=c;++cv;}
+    }
+    fprintf(stderr,"XsSync466 spare attrs=%u recursive=%u cond=%u\n",attrs,mutexes,cv);
+}
 static ABI int32_t attr_init(GuestAttr **out) {
     if (!out) return orbis_error(EINVAL);
     GuestAttr *attr = malloc(sizeof(*attr));
+    if (!attr) attr=sync_fallback(reserve_attr,"attr-heap",ENOMEM,out);
     if (!attr) return orbis_error(ENOMEM);
     attr->type = 1; *out = attr; return 0;
 }
@@ -65,16 +126,13 @@ static ABI __attribute__((noinline)) int32_t mutex_init(GuestMutex **out, GuestA
     if (!out || (attr && !*attr)) return orbis_error(EINVAL);
     int type = attr ? (*attr)->type : 1;
     if (type < 1 || type > 4) return orbis_error(EINVAL);
-    GuestMutex *mutex = malloc(sizeof(*mutex));
-    if (!mutex) return orbis_error(ENOMEM);
-    pthread_mutexattr_t native_attr;
-    int e = pthread_mutexattr_init(&native_attr);
-    if (e) { free(mutex); return orbis_error(e); }
-    int native_type = type == 2 ? PTHREAD_MUTEX_RECURSIVE : type == 3 ? PTHREAD_MUTEX_NORMAL : PTHREAD_MUTEX_ERRORCHECK;
-    e = pthread_mutexattr_settype(&native_attr, native_type);
-    if (!e) e = pthread_mutex_init(&mutex->native, &native_attr);
-    pthread_mutexattr_destroy(&native_attr);
-    if (e) { free(mutex); return orbis_error(e); }
+    GuestMutex *mutex=NULL;
+    const char *stage;
+    int e=new_mutex(&mutex,type,&stage);
+    if(e){
+        mutex=sync_fallback(type==2 ? reserve_recursive : NULL,stage,e,out);
+        if(!mutex)return orbis_error(e);
+    }
     *out = mutex; ++created;
     trace_mutex("init", out, (uintptr_t)mutex, 0, __builtin_return_address(0));
     return 0;
@@ -149,15 +207,18 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
 }
 /* Condition variables: opaque handles over host pthread_cond (CLOCK_REALTIME,
  * like FreeBSD's default), sharing the host mutex behind GuestMutex. */
-typedef struct { pthread_cond_t native; } GuestCond;
+
 static size_t conds, waits, wakeups;
 static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
     (void)attr; (void)name;
     if (!out) return orbis_error(EINVAL);
-    GuestCond *c = malloc(sizeof(*c));
-    if (!c) return orbis_error(ENOMEM);
-    int e = pthread_cond_init(&c->native, NULL);
-    if (e) { free(c); return orbis_error(e); }
+    GuestCond *c=NULL;
+    const char *stage;
+    int e=new_cond(&c,&stage);
+    if(e){
+        c=sync_fallback(reserve_cond,stage,e,out);
+        if(!c)return orbis_error(e);
+    }
     *out = c; ++conds; return 0;
 }
 static int32_t ensure_cond(GuestCond **cond) {
@@ -269,4 +330,3 @@ void runtime_mutex_report(void) {
     printf("Runtime: mutexes created=%zu, locks=%zu, unlocks=%zu\n", created, locks, unlocks);
     printf("Runtime: condition variables created=%zu, waits=%zu, wakeups=%zu\n", conds, waits, wakeups);
 }
-

@@ -10,6 +10,7 @@
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
 
+namespace XsUpload471 { struct Candidate; }
 namespace Vulkan {
 
 class Instance;
@@ -57,6 +58,7 @@ public:
     /// Upload watermark charge, excluding at most one completed warm GPU block.
     [[nodiscard]] u64 UploadPressureBytes() const;
     void ReclaimCompletedUploads();
+    bool PaceUpload471(u64 limit,u64 room,bool valid);
 
 private:
     struct Block {
@@ -85,6 +87,8 @@ private:
     void TrimRing(Ring& ring, bool force = false);
     void TrimLarge(std::vector<LargeBuffer>& cache);
     void TrimForAllocationPressure(u64 incoming_bytes);
+    bool Window471(XsUpload471::Candidate& earliest) const;
+    void BeforeGrowth471();
 
     void PublishStats() const;
 

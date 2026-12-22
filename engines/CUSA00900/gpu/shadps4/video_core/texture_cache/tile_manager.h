@@ -47,6 +47,10 @@ public:
                          Vulkan::Runtime& runtime, StreamBuffer& stream_buffer);
     ~TileManager();
 
+    std::pair<const Buffer*, u64> DetileUpload(const VideoCore::Buffer* in_buffer, u64 in_offset,
+                                               const ImageInfo& info,
+                                               std::span<vk::BufferImageCopy> copies);
+
     void TileImage(Image& in_image, std::span<vk::BufferImageCopy> buffer_copies,
                    const VideoCore::Buffer* out_buffer, u64 out_offset);
 

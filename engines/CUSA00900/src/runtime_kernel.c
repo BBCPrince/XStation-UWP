@@ -251,14 +251,15 @@ static ABI int32_t thread_once(int32_t *once,void (ABI *routine)(void)) {
 static ABI int32_t posix_once(int32_t *once,void (ABI *routine)(void)) { return thread_once(once,routine) ? 22 : 0; }
 #define KEYS 256
 typedef void (ABI *KeyDestructor)(void *);
-static struct { int used; KeyDestructor destructor; } keys[KEYS];
+static struct { int used; KeyDestructor destructor; uint32_t gen; } keys[KEYS]; /* audit 2026-12-05: gen per create */
 static pthread_mutex_t key_lock=PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local void *key_values[KEYS];
+static _Thread_local uint32_t key_gens[KEYS];
 static ABI int32_t key_create(uint32_t *key,KeyDestructor destructor) {
     if (!key) return ERR(22);
     pthread_mutex_lock(&key_lock);
     for (uint32_t i=1;i<KEYS;++i) if (!keys[i].used) {
-        keys[i].used=1; keys[i].destructor=destructor;
+        keys[i].used=1; keys[i].destructor=destructor; __atomic_add_fetch(&keys[i].gen,1,__ATOMIC_RELEASE);
         pthread_mutex_unlock(&key_lock);
         *key=i; return 0;
     }
@@ -275,15 +276,17 @@ static ABI int32_t key_delete(uint32_t key) {
 }
 static ABI int32_t key_set(uint32_t key,void *value) {
     if (!key || key>=KEYS || !keys[key].used) return ERR(22);
-    key_values[key]=value; return 0;
+    key_values[key]=value; key_gens[key]=__atomic_load_n(&keys[key].gen,__ATOMIC_ACQUIRE); return 0;
 }
-static ABI void *key_get(uint32_t key) { return key && key<KEYS ? key_values[key] : NULL; }
+static ABI void *key_get(uint32_t key) {
+    return key && key<KEYS && key_gens[key]==__atomic_load_n(&keys[key].gen,__ATOMIC_ACQUIRE) ? key_values[key] : NULL;
+}
 void runtime_thread_keys_cleanup(void) {
     for (int round=0;round<4;++round) {
         int any=0;
         for (uint32_t i=1;i<KEYS;++i) {
             void *value=key_values[i];
-            if (!value || !keys[i].used || !keys[i].destructor) continue;
+            if (!value || !keys[i].used || !keys[i].destructor || key_gens[i]!=keys[i].gen) continue;
             key_values[i]=NULL; any=1;
             keys[i].destructor(value);
         }

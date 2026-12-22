@@ -1,3 +1,4 @@
+#include "trace478.h"
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -81,6 +82,7 @@ static constexpr u32 tessellation_offchip_buffer_size = 0x800000u;
 static void ResetSubmissionLock(Platform::InterruptId irq) {
     std::unique_lock lock{m_wait_idle};
     submission_lock = 0;
+    Route478::mark(Route478::PermitReset);
     cv_lock.notify_all();
 }
 
@@ -298,8 +300,13 @@ void PS4_SYSV_ABI sceGnmDingDong(u32 gnm_vqid, u32 next_offs_dw) {
         return;
     }
 
+    Route478::Scope submit478(Route478::SubmitAPI,1);
+    const auto submitLock478=Route478::us();
     std::scoped_lock lk{m_submit_lock};
+    const auto permit478=Route478::us();
+    Route478::log(Route478::SubmitLock,submitLock478,permit478,1,30);
     WaitGpuIdle();
+    Route478::elapsed(Route478::WaitPermit,permit478,1,30);
 
     if (DebugState.ShouldPauseInSubmit()) {
         DebugState.PauseGuestThreads();
@@ -1469,7 +1476,7 @@ s32 PS4_SYSV_ABI sceGnmSetEmbeddedPsShader(u32* cmdbuf, u32 size, u32 shader_id,
 
     constexpr static std::array ps1_code alignas(256) = {
         0xbeeb03ffu, 0x00000003u, // s_mov_b32     vcc_hi, $0x00000003
-        0x7e040280u,              // v_mov_b32     v2, 0 
+        0x7e040280u,              // v_mov_b32     v2, 0
         0xf8001803u, 0x02020202u, // exp           mrt0, v2, v2, off, off vm done
         0xbf810000u,              // s_endpgm
 
@@ -2295,8 +2302,13 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
     auto* cmdbuf = dcb_gpu_addrs[count - 1];
     const auto size_dw = dcb_sizes_in_bytes[count - 1] / 4;
 
+    Route478::Scope submit478(Route478::SubmitAPI,2);
+    const auto submitLock478=Route478::us();
     std::scoped_lock lk{m_submit_lock};
+    const auto permit478=Route478::us();
+    Route478::log(Route478::SubmitLock,submitLock478,permit478,2,30);
     WaitGpuIdle();
+    Route478::elapsed(Route478::WaitPermit,permit478,2,30);
 
     const s32 patch_result =
         PatchFlipRequest(cmdbuf, size_dw, vo_handle, buf_idx, flip_mode, flip_arg, nullptr /*unk*/);
@@ -2338,8 +2350,13 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
         }
     }
 
+    Route478::Scope submit478(Route478::SubmitAPI,3);
+    const auto submitLock478=Route478::us();
     std::scoped_lock lk{m_submit_lock};
+    const auto permit478=Route478::us();
+    Route478::log(Route478::SubmitLock,submitLock478,permit478,3,30);
     WaitGpuIdle();
+    Route478::elapsed(Route478::WaitPermit,permit478,3,30);
 
     return PerformSubmit(count, const_cast<const u32**>(dcb_gpu_addrs), dcb_sizes_in_bytes,
                          const_cast<const u32**>(ccb_gpu_addrs), ccb_sizes_in_bytes);
@@ -2355,12 +2372,18 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffers(u32 count, const u32* dcb_gpu_addrs[
 s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     HLE_TRACE;
     LOG_DEBUG(Lib_GnmDriver, "called");
+    Route478::Scope submit478(Route478::SubmitAPI,4);
+    const auto submitLock478=Route478::us();
     std::scoped_lock lk{m_submit_lock};
+    const auto permit478=Route478::us();
+    Route478::log(Route478::SubmitLock,submitLock478,permit478,4,30);
     WaitGpuIdle();
+    Route478::elapsed(Route478::WaitPermit,permit478,4,30);
     if (!liverpool->IsGpuIdle()) {
         submission_lock = true;
     }
     liverpool->SubmitDone();
+    Route478::mark(Route478::NotifyDone);
     send_init_packet = true;
     ++frames_submitted;
     DebugState.IncGnmFrameNum();

@@ -1,3 +1,4 @@
+#include "trace478.h"
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -479,7 +480,9 @@ int PS4_SYSV_ABI sceKernelWaitEqueue(OrbisKernelEqueue eq, OrbisKernelEvent* ev,
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
 
+    const auto wait478=Route478::us();
     *out = equeue->WaitForEvents(ev, num, timo);
+    Route478::elapsed(Route478::QueueWait,wait478,*out>0?unsigned(ev[0].filter):0,150);
 
     if (*out == 0) {
         return ORBIS_KERNEL_ERROR_ETIMEDOUT;

@@ -45,3 +45,4 @@ __pycache__/
 *.dmp
 *.pkg
 *.psarc
+xstation_report_config.h

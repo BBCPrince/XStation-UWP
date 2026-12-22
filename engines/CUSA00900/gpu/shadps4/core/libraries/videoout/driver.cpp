@@ -1,3 +1,4 @@
+#include "trace478.h"
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -13,6 +14,7 @@
 #endif
 #include "common/assert.h"
 #include "bbport_toggles.h"
+#include "xs_flip219.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/debug.h"
 #include "common/thread.h"
@@ -312,10 +314,19 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
 }
 
 void VideoOutDriver::Flip(const Request& req) {
+    Route478::Scope flip478(Route478::Flip);
     // Update HDR status before presenting, then present the frame (bbport: on the swap thread).
-    RunPresenter([this, frame = req.frame, hdr = req.port->is_hdr] {
+    auto sample=XsFlip::stamps[req.frame->id];
+    sample.flip=XsFlip::now();
+    sample.mode=XsFlip::mode;
+    sample.rate=int(req.port->flip_rate);
+    RunPresenter([this, frame = req.frame, hdr = req.port->is_hdr, sample] {
+        XsFlip::current=sample;
+        XsFlip::current.call=XsFlip::now();
         presenter->SetHDR(hdr);
         presenter->Present(frame);
+        XsFlip::current.done=XsFlip::now();
+        XsFlip::record();
     });
     Vulkan::FrameCapture::OnFlip(req.index >= 0 ? req.port->buffer_slots[req.index].address_left
                                                 : 0);
@@ -582,6 +593,8 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 }
 
 void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop) {
+    Route478::Scope prep478(Route478::PrepareFlip,is_eop);
+    const auto xs_begin=XsFlip::now();
     Vulkan::Frame* frame;
     if (index == -1) {
         frame = presenter->PrepareBlankFrame(false);
@@ -594,6 +607,12 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
 
     {
         std::scoped_lock lock{mutex};
+        auto& measured=XsFlip::stamps[frame->id];
+        measured={};
+        measured.begin=xs_begin;
+        measured.queued=XsFlip::now();
+        measured.ready=frame->ready_tick;
+        measured.game=index>=0;
         requests.push({
             .frame = frame,
             .port = port,
@@ -662,6 +681,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         // Check if it's time to take a request.
         auto& vblank_status = main_port.vblank_status;
         const auto now = std::chrono::steady_clock::now();
+        bool consumed=false;
         const bool flip_slot = !frame_limit || now >= next_flip;
         if (flip_slot && vblank_status.count % (main_port.flip_rate + 1) == 0) {
             const auto request = receive_request();
@@ -677,6 +697,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                     }
                 }
             } else {
+                consumed=true;
                 Flip(request);
                 FRAME_END;
             }
@@ -707,6 +728,26 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
 
         if (!immediate_flips || main_port.flip_rate != 0) {
+            // Only use the time the original timer would otherwise sleep.
+            // Consume at most one real request per tick. Preserve the vblank
+            // event cadence, explicit flip divisors, and the capped path.
+            if (XsFlip::check() && !consumed && !immediate_flips &&
+                main_port.flip_rate==0 && separate_swap && main_port.is_open) {
+                const auto until=tick_deadline+std::min(timer.GetTotalWait(),std::chrono::nanoseconds{0});
+                if (std::chrono::steady_clock::now()<until) {
+                    Request early{};
+                    {
+                        std::unique_lock lk{mutex};
+                        if(request_cv.wait_until(lk,until,[&]{return !requests.empty();}) &&
+                           !token.stop_requested() && !DebugState.IsGuestThreadsPaused() &&
+                           main_port.flip_rate==0) {
+                            early=requests.front();
+                            requests.pop();
+                        }
+                    }
+                    if(early){Flip(early);FRAME_END;}
+                }
+            }
             timer.End();
             continue;
         }

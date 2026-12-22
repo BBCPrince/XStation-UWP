@@ -1,3 +1,4 @@
+#include "xs196_pgo.h"
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport: speculative draw preparation on worker threads (see vk_draw_prep.h).
 
@@ -14,6 +15,7 @@
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "bb_port_fixes.h" // ports 2026-12-08
 #include <xxhash.h>
 
 namespace Vulkan {
@@ -138,8 +140,11 @@ void PrepareVertexInputs(const Shader::Info& vs, const Shader::Gcn::FetchShaderD
         // The V# may come from user data the guest is still writing: an unknown format leaves
         // the inputs to the GPU thread, which reads them once the draw is submitted (the
         // assertion in SurfaceFormat stopped the process here).
+        // ports 2026-12-08: the invalid data format gets a placeholder (LiverpoolToVK::VertexInputFormat).
         const vk::Format format =
-            LiverpoolToVK::TrySurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
+            buffer.GetDataFmt() == AmdGpu::DataFormat::FormatInvalid && BbPortFixes::VertexZero()
+                ? LiverpoolToVK::VertexInputFormat(buffer)
+                : LiverpoolToVK::TrySurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
         if (format == vk::Format::eUndefined &&
             buffer.GetDataFmt() != AmdGpu::DataFormat::FormatInvalid) {
             out.valid = false;
@@ -153,7 +158,7 @@ void PrepareVertexInputs(const Shader::Info& vs, const Shader::Gcn::FetchShaderD
         });
         bindings.push_back({
             .binding = attrib.semantic,
-            .stride = buffer.GetStride(),
+            .stride = LiverpoolToVK::VertexInputStride(buffer), // ports 2026-12-08
             .inputRate = step_rate == InstanceIdType::None ? vk::VertexInputRate::eVertex
                                                            : vk::VertexInputRate::eInstance,
             .divisor = step_rate == InstanceIdType::OverStepRate0 ? regs.vgt_instance_step_rate_0
@@ -198,7 +203,9 @@ void PrepareVertexInputs(const Shader::Info& vs, const Shader::Gcn::FetchShaderD
 
 DrawPreparation::DrawPreparation(PipelineCache& pipeline_cache_)
     : pipeline_cache{pipeline_cache_} {
-    worker_count = DefaultWorkerCount();
+    const int mode=XsPrep::Mode();
+    worker_count = mode==1 ? 0u : mode==2 ? 1u : DefaultWorkerCount();
+    std::printf("XsPrep mode=%d workers=%u scanner=%d\n",mode,worker_count,worker_count!=0);
     if (worker_count) {
         scanner = std::jthread([this](std::stop_token stop) { ScannerLoop(stop); });
     }

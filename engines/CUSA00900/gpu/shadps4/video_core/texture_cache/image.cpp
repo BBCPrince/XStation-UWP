@@ -1,14 +1,25 @@
+#include "first480.h"
+#include "ahead483.h"
+#include <bitset>
+#include "learn482.h"
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "bbport_toggles.h"
 #include "bbport_memory_ledger.h"
 #include <ranges>
+#include <chrono>
+#include "bbport_process_memory.h"
+#include <vulkan/vulkan_format_traits.hpp>
+#include "xs_transfer.h"
+#include "pressure473.h"
+#include "stream475.h"
 #include <vector>
 #include <utility>
 #include <mutex>
 #include <memory>
 #include <map>
+#include <set>
 #include <atomic>
 #include <cstdlib>
 #include <fmt/format.h>
@@ -117,7 +128,7 @@ thread_local bool bb_image_shareable = false;
 static bool BbImageSuballoc() {
     static const bool on = [] {
         const char* env = std::getenv("BB_IMAGE_SUBALLOC");
-        return !env || env[0] != '0';
+        return !env || env[0] != '0'; // eleventh version: on again (the user: the glows are an old bug, not this)
     }();
     return on;
 }
@@ -151,6 +162,436 @@ static void BbLogImageAllocation(VmaAllocator allocator, const char* what, VkRes
                     mib(driver.heapUsage[h]), mib(driver.heapBudget[h]));
     }
     std::fflush(stdout);
+}
+
+// Spare images have never held game content. Their initialization commands
+// were recorded earlier on the same ordered graphics queue as the first use.
+namespace {
+thread_local bool xs_speculative=false;
+struct XsShape {
+    Learn482::Pattern learn{};
+    unsigned streamKey{};
+    Reserve484::Layout reserve484{};
+    std::bitset<192> fromStream{};
+    vk::ImageCreateInfo key{};
+    ImageInfo recipe{};
+    u32 skip=0;
+    u32 demand=0;
+    u32 cooldown=0;
+    u32 misses475=0;
+    u64 lastRequest{};
+    std::vector<std::unique_ptr<UniqueImage>> blank;
+    std::vector<std::unique_ptr<Image>> ready;
+};
+struct XsStock {
+    Reserve484::Plan plan484{};
+    std::mutex lock;
+    Vulkan::Runtime* owner=nullptr;
+    std::vector<XsShape> shapes;
+    u64 bytes=0, count=0, requests=0, hits=0, fills=0, failed=0, last=0;
+    std::chrono::steady_clock::time_point refill{};
+    u64 rawCount{},rawBytes{},created476{};
+    std::chrono::steady_clock::time_point sleep476{};
+    u64 made475{},us475{},max475{},hits475{},skip475{},last475{};
+    std::chrono::steady_clock::time_point pause475{};
+};
+XsStock& Stock() {
+    static XsStock store;
+    return store;
+}
+bool XsTake(Image& dst, const vk::ImageCreateInfo& ci, u32 skip) {
+    if (xs_speculative || !dst.info.props.is_block || ci.arrayLayers!=1 ||
+        ci.imageType!=vk::ImageType::e2D || ci.extent.depth!=1 || ci.extent.width>256 ||
+        ci.extent.height>256 || ci.mipLevels<3 || ci.samples!=vk::SampleCountFlagBits::e1 ||
+        !BbImageSuballoc()) return false;
+    auto& s=Stock();
+    std::unique_ptr<Image> source;
+    {
+        std::scoped_lock guard{s.lock};
+        if (!s.owner) s.owner=dst.runtime;
+        if (s.owner!=dst.runtime) return false;
+        ++s.requests;
+        const auto streamKey=Ahead483::key(dst.info.size.width,dst.info.size.height,dst.info.resources.levels,
+            Ahead483::vkCode(unsigned(ci.format)));
+        if(Ahead483::mode.load(std::memory_order_relaxed))
+            Ahead483::demand(streamKey,Ahead483::serial.load(std::memory_order_relaxed),true);
+        auto it=std::find_if(s.shapes.begin(),s.shapes.end(),[&](const auto& x){return x.key==ci;});
+        if (it==s.shapes.end()) {
+            if (s.shapes.size()>=128) return false;
+            auto& p=s.shapes.emplace_back();
+            p.streamKey=streamKey;
+            p.key=ci; p.recipe=dst.info; p.skip=skip; p.demand=1;p.lastRequest=s.requests;
+            return false;
+        }
+        // Different original sizes can converge after the renderer drops a mip.
+        it->streamKey=streamKey;
+        it->lastRequest=s.requests;
+        it->demand=std::min(16384u,it->demand+1);
+        if (it->ready.empty()) {
+            it->misses475=std::min(128u,it->misses475+1);
+            return false;
+        }
+        if(Learn482::enabled())it->learn.note(Learn482::frame.load(std::memory_order_relaxed),false);
+        source=std::move(it->ready.back());
+        it->ready.pop_back();
+        ++s.hits; ++s.hits475; --s.count; s.bytes-=source->GetHostImageSize();
+    }
+    // Swapping the entire deque preserves allocation size, synchronization
+    // state and backing addresses. No guest mappings or image views transfer.
+    dst.backing_images.swap(source->backing_images);
+    dst.backing=&dst.backing_images.front();
+    source->backing=nullptr;
+    return true;
+}
+}
+// Single-use dedicated color images. The stock never holds guest data or
+// records a command. Only the physical resource is moved to a real image.
+namespace {
+struct ColorShape458 {
+    vk::ImageCreateInfo key{};
+    unsigned requests{};
+    std::vector<std::unique_ptr<UniqueImage>> ready;
+};
+struct ColorStock458 {
+    Vulkan::Runtime* owner{};
+    std::vector<ColorShape458> shapes;
+    u64 bytes{},count{},hits{},requests{},next{},last{},made{},failed{},cost{},busy{};
+};
+ColorStock458 colors458;
+bool Take458(UniqueImage& dst, Vulkan::Runtime& rt, const vk::ImageCreateInfo& ci) {
+    const u32 w=ci.extent.width;
+    if(xs_speculative || ci.pNext || ci.queueFamilyIndexCount || ci.pQueueFamilyIndices ||
+       (w!=128 && w!=256 && w!=512) || ci.extent.height!=w || ci.extent.depth!=1 ||
+       ci.mipLevels!=(w==128?8u:w==256?9u:10u) || ci.arrayLayers!=1 ||
+       ci.samples!=vk::SampleCountFlagBits::e1 || ci.imageType!=vk::ImageType::e2D ||
+       (ci.format!=vk::Format::eR8G8B8A8Unorm && ci.format!=vk::Format::eR8G8B8A8Uint))return false;
+    auto& c=colors458;
+    std::scoped_lock lock{Stock().lock};
+    if(!c.owner)c.owner=&rt;
+    if(c.owner!=&rt)return false;
+    ++c.requests;
+    c.busy=BbProcessMemory::TickMilliseconds();
+    for(auto& s:c.shapes)if(s.key==ci){
+        if(s.requests<4096)++s.requests;
+        if(s.ready.empty())return false;
+        auto& p=s.ready.back();
+        if(p->device!=dst.device || p->allocator!=dst.allocator || p->image_ci!=ci)return false;
+        const auto size=p->size_bytes;
+        dst=std::move(*p);
+        dst.size_bytes=size; // UniqueImage::operator= does not transfer this field.
+        s.ready.pop_back();
+        c.bytes-=size;--c.count;
+        if(++c.hits<=3 || c.hits%16==0)
+            std::printf("XsColor458 tick=%llu hit=%llu requests=%llu w=%u pending=%llu bytes=%llu\n",
+                (unsigned long long)c.busy,(unsigned long long)c.hits,(unsigned long long)c.requests,w,
+                (unsigned long long)c.count,(unsigned long long)c.bytes);
+        return true;
+    }
+    // A color chain establishes a compatible format and usage. Prepare
+    // only the three square layouts explicitly supported by the cache.
+    const auto props=rt.GetInstance().GetPhysicalDevice().getImageFormatProperties2(
+        vk::PhysicalDeviceImageFormatInfo2{.format=ci.format,.type=ci.imageType,
+            .tiling=ci.tiling,.usage=ci.usage,.flags=ci.flags});
+    if(props.result==vk::Result::eSuccess){
+        const auto& limits=props.value.imageFormatProperties;
+        for(const u32 side:{256u,128u,512u}){
+            auto key=ci;
+            key.extent.width=key.extent.height=side;
+            key.mipLevels=side==128?8u:side==256?9u:10u;
+            if(c.shapes.size()>=12 || side>limits.maxExtent.width || side>limits.maxExtent.height ||
+               key.mipLevels>limits.maxMipLevels || u64(side)*side*8>limits.maxResourceSize)continue;
+            bool known=false;
+            for(const auto& other:c.shapes)if(other.key==key){known=true;break;}
+            if(!known)c.shapes.push_back({key,side==w?1u:0u,{}});
+        }
+    }
+    std::printf("XsSeed458 tick=%llu format=%u w=%u shapes=%zu\n",
+        (unsigned long long)c.busy,unsigned(ci.format),w,c.shapes.size());
+    return false;
+}
+}
+// A single speculative allocation during a quiet interval. No guest
+// addresses, view objects, or tile layouts are cached by this pool.
+void Fill458(const Vulkan::Instance& instance, Vulkan::Runtime& rt, u64 freeBytes, u64 now) {
+    auto& c=colors458;
+    vk::ImageCreateInfo key{};
+    constexpr u64 cap=12_MB;
+    std::unique_ptr<UniqueImage> drop;
+    {
+        std::scoped_lock lock{Stock().lock};
+        if(c.owner!=&rt || now<c.next)return;
+        c.next=now+24;
+        if(now-c.last>=2500){
+            c.last=now;
+            std::printf("XsColor458 tick=%llu made=%llu us=%llu hit=%llu asked=%llu failed=%llu pending=%llu KiB=%llu\n",
+                (unsigned long long)now,(unsigned long long)c.made,(unsigned long long)c.cost,
+                (unsigned long long)c.hits,(unsigned long long)c.requests,(unsigned long long)c.failed,
+                (unsigned long long)c.count,(unsigned long long)(c.bytes>>10));
+        }
+        if(freeBytes<416_MB){
+            for(auto& s:c.shapes)if(!s.ready.empty()){
+                drop=std::move(s.ready.back());s.ready.pop_back();
+                c.bytes-=drop->size_bytes;--c.count;break;
+            }
+            return;
+        }
+        if(c.count>=24 || freeBytes<528_MB || now<c.busy+150)return;
+        unsigned best=0;
+        for(auto& s:c.shapes) {
+            const auto w=s.key.extent.width;
+            const auto max=w==512?4u:w==256?12u:14u;
+            const unsigned seed=w==256?6u:w==128?4u:2u;
+            if(s.ready.size()>=std::min(max,std::max(seed,1+s.requests/2)) ||
+               c.bytes+u64(w)*w*6+65536>cap)continue;
+            const auto priority=(seed+std::min(24u,s.requests))*128/(1+s.ready.size());
+            if(priority>best){best=priority;key=s.key;}
+        }
+        if(!best)return;
+    }
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(instance.GetAllocator(),budgets);
+    u64 blocks=0;
+    for(auto& b:budgets)blocks+=b.statistics.blockCount;
+    if(blocks>=670 || bb_image_shareable || xs_speculative)return;
+    const auto begin=std::chrono::steady_clock::now();
+    auto fresh=std::make_unique<UniqueImage>(instance.GetDevice(),instance.GetAllocator());
+    {
+        struct Reset {~Reset(){xs_speculative=false;}} reset;
+        xs_speculative=true;
+        fresh->Create(key);
+    }
+    const u64 us=std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now()-begin).count();
+    std::scoped_lock lock{Stock().lock};
+    if(c.owner!=&rt)return;
+    c.cost+=us;
+    if(!*fresh || !fresh->size_bytes || fresh->size_bytes+c.bytes>cap){
+        ++c.failed;c.next=now+1000;return;
+    }
+    for(auto& s:c.shapes)if(s.key==key){
+        ++c.made;++c.count;c.bytes+=fresh->size_bytes;
+        s.ready.push_back(std::move(fresh));
+        if(us>1200)c.next=now+350;
+        break;
+    }
+}
+static std::atomic<u64> xs_format_epoch{1};
+// Release worker receives only completed images, after removing every native view.
+// Recycle only physical allocations. The next Image gets its own guest metadata,
+// state, views and the same zero-fill initialization as a fresh shared allocation.
+namespace {
+bool Enabled472() {
+    static const bool active=[] {
+        bool enabled=true;
+        if(const char* root=std::getenv("BB_GPU_USER_DIR");root && *root) {
+            const auto path=std::string(root)+"\\texture-reuse.txt";
+            if(auto* f=std::fopen(path.c_str(),"rb")) {
+                enabled=std::fgetc(f)!='0';
+                std::fclose(f);
+            }
+        }
+        std::printf("XsReuse472 active=%d maxKiB=8192 maxImages=128\n",int(enabled));
+        return enabled;
+    }();
+    return active;
+}
+bool Shape472(const vk::ImageCreateInfo& ci) {
+    return !ci.pNext && !ci.queueFamilyIndexCount && ci.sharingMode==vk::SharingMode::eExclusive &&
+        ci.imageType==vk::ImageType::e2D && ci.extent.depth==1 && ci.extent.width<=256 &&
+        ci.extent.height<=256 && ci.arrayLayers==1 && ci.samples==vk::SampleCountFlagBits::e1 &&
+        ci.tiling==vk::ImageTiling::eOptimal && ci.initialLayout==vk::ImageLayout::eUndefined &&
+        ci.format>=vk::Format::eBc1RgbUnormBlock && ci.format<=vk::Format::eBc7SrgbBlock &&
+        bool(ci.usage & vk::ImageUsageFlagBits::eTransferDst) && BbImageSuballoc();
+}
+struct Reuse472 {
+    struct Entry {UniqueImage object{}; u64 stamp{};};
+    std::array<Entry,128> free{};
+    Vulkan::Runtime* owner{};
+    std::mutex lock;
+    u64 bytes{},count{},accepted{},requests{},hits{},rejects{},expired{},last{};
+    void remove(Entry& x,UniqueImage& dst) {
+        const auto n=x.object.size_bytes;
+        dst=std::move(x.object);
+        dst.size_bytes=n;
+        --count;bytes-=n;
+    }
+    bool take(Vulkan::Runtime& rt,UniqueImage& dst,const vk::ImageCreateInfo& ci) {
+        if(xs_speculative || !Shape472(ci) || !Enabled472())return false;
+        std::scoped_lock guard{lock};
+        if(owner && owner!=&rt)return false;
+        owner=&rt;
+        ++requests;
+        if(!count)return false;
+        for(auto& x:free) {
+            if(!x.object || x.object.allocator!=dst.allocator || x.object.device!=dst.device ||
+               x.object.image_ci!=ci)continue;
+            remove(x,dst);
+            ++hits;
+            return true;
+        }
+        return false;
+    }
+    void sweep(Vulkan::Runtime& rt,u64 room,bool valid,bool closing=false) {
+        if(!Enabled472())return;
+        const u64 now=BbProcessMemory::TickMilliseconds();
+        const auto rule=XsPressure473::policy(room,valid,XsPressure473::enabled());
+        const bool drain=closing || rule.drain;
+        std::unique_lock guard{lock};
+        if(owner!=&rt)return;
+        unsigned budget=drain?128:2;
+        for(auto& x:free) {
+            if(!count || !budget)break;
+            if(!x.object || (!drain && rule.keep(bytes,now,x.stamp)))continue;
+            UniqueImage old;
+            remove(x,old);
+            --budget;++expired;
+            guard.unlock();
+            old.Destroy();
+            guard.lock();
+        }
+        if(now-last>=2000 || closing) {
+            std::printf("XsReuse472 tick=%llu asks=%llu kept=%llu hits=%llu rejects=%llu released=%llu count=%llu KiB=%llu\n",
+                (unsigned long long)now,(unsigned long long)requests,(unsigned long long)accepted,
+                (unsigned long long)hits,(unsigned long long)rejects,(unsigned long long)expired,
+                (unsigned long long)count,(unsigned long long)(bytes>>10));
+            last=now;
+        }
+        if(closing) {
+            ASSERT(!bytes && !count);
+            owner=nullptr;
+            accepted=requests=hits=rejects=expired=last=0;
+        }
+    }
+};
+Reuse472& Returned472() { static Reuse472 pool;return pool; }
+}
+bool Offer472(Vulkan::Runtime& rt,UniqueImage& src,u64 headroom) {
+    if(!src || !src.allocation || !src.size_bytes || src.size_bytes>256_KB ||
+       !Shape472(src.image_ci) || !Enabled472())return false;
+    const auto rule=XsPressure473::policy(headroom,true,XsPressure473::enabled());
+    if(!rule.target)return false;
+    auto& p=Returned472();
+    std::scoped_lock guard{p.lock};
+    if(p.owner!=&rt || p.count>=p.free.size() || !rule.admit(p.bytes,src.size_bytes)) {
+        ++p.rejects;
+        return false;
+    }
+    for(auto& x:p.free)if(!x.object) {
+        const auto n=src.size_bytes;
+        x.object=std::move(src);
+        x.object.size_bytes=n;
+        x.stamp=BbProcessMemory::TickMilliseconds();
+        ++p.accepted;++p.count;p.bytes+=n;
+        return true;
+    }
+    return false;
+}
+void Pressure472(Vulkan::Runtime& rt,u64 room,bool valid) {
+    Returned472().sweep(rt,room,valid);
+}
+
+
+#include "prep476.inc"
+void XsDropStock(Vulkan::Runtime& runtime) {
+    Returned472().sweep(runtime,0,false,true);
+    xs_format_epoch.fetch_add(1,std::memory_order_relaxed);
+    auto& s=Stock();
+    std::scoped_lock guard{s.lock};
+    if(colors458.owner==&runtime)colors458=ColorStock458{};
+    if (s.owner!=&runtime) return;
+    s.made475=s.us475=s.max475=s.hits475=s.skip475=s.last475=0;
+    s.pause475={};s.refill={};s.rawCount=s.rawBytes=s.created476=0;s.sleep476={};
+    Ahead483::reset();s.plan484={};
+    s.shapes.clear(); s.owner=nullptr; s.count=s.bytes=s.requests=s.hits=s.fills=s.failed=s.last=0;
+}
+void XsRefill(const Vulkan::Instance& instance, Vulkan::Runtime& runtime, Common::SlotVector<ImageView>& slots) {
+    auto& s=Stock();
+    using Clock=std::chrono::steady_clock;
+    const auto begin=Clock::now();
+    static thread_local Clock::time_point check458{};
+    if(begin>=check458) {
+        check458=begin+std::chrono::milliseconds(20);
+        const auto budget458=BbProcessMemory::Get();
+        Pressure472(runtime,budget458.available_commit,budget458.app_info_valid);
+        if(budget458.app_info_valid)Fill458(instance,runtime,budget458.available_commit,BbProcessMemory::TickMilliseconds());
+    }
+    {
+        std::scoped_lock guard{s.lock};
+        if (s.owner!=&runtime || begin-s.refill<std::chrono::milliseconds(12)) return;
+        s.refill=begin;
+        const auto now=BbProcessMemory::TickMilliseconds();
+        if(now-s.last>=5000){
+            std::printf("XsStock tick=%llu requests=%llu hits=%llu filled=%llu failed=%llu pending=%llu bytes=%llu\n",
+                (unsigned long long)now,(unsigned long long)s.requests,(unsigned long long)s.hits,
+                (unsigned long long)s.fills,(unsigned long long)s.failed,(unsigned long long)s.count,(unsigned long long)s.bytes);
+            s.last=now;
+        }
+        if(s.bytes>=(Enabled472()?16_MB:24_MB) || s.count>=(Enabled472()?256u:384u)) return;
+    }
+    const auto app=BbProcessMemory::Get();
+    const auto dt=Stream475::priorUs.load(std::memory_order_relaxed);
+    const auto plan=Stream475::plan(app.available_commit,app.app_bytes,app.app_info_valid,Enabled472(),dt);
+    {
+        std::scoped_lock guard{s.lock};
+        const auto now=BbProcessMemory::TickMilliseconds();
+        if(now-s.last475>=2000) {
+            std::printf("XsStock475 tick=%llu room=%llu made=%llu hit=%llu us=%llu peak_us=%llu paused=%llu left=%llu cap=%u\n",
+                (unsigned long long)now,(unsigned long long)(app.available_commit>>20),
+                (unsigned long long)s.made475,(unsigned long long)s.hits475,(unsigned long long)s.us475,
+                (unsigned long long)s.max475,(unsigned long long)s.skip475,(unsigned long long)s.count,plan.images);
+            std::printf("XsReserve476 tick=%llu blanks=%llu KiB=%llu totalKiB=%llu created=%llu\n",
+              (unsigned long long)now,(unsigned long long)s.rawCount,(unsigned long long)(s.rawBytes>>10),
+              (unsigned long long)((s.rawBytes+s.bytes)>>10),(unsigned long long)s.created476);
+            s.last475=now;
+            s.made475=s.us475=s.max475=s.hits475=s.skip475=0;
+        }
+        if(dt>21000)s.pause475=begin+std::chrono::milliseconds(48);
+        if(!plan.limit || begin<s.pause475){++s.skip475;return;}
+    }
+    for(unsigned i=0;i<plan.limit && Clock::now()-begin<std::chrono::microseconds(plan.us);++i){
+        ImageInfo info{};
+        u32 skip=0;
+        size_t j=0;
+        {
+            std::scoped_lock guard{s.lock};
+            if(s.owner!=&runtime || s.bytes+256_KB>plan.bytes || s.count>=plan.images ||
+               (s.rawCount && (s.bytes+s.rawBytes+256_KB>16_MB || s.count+s.rawCount>=256)))return;
+            if(Ahead483::mode.load(std::memory_order_relaxed)==3){
+                // Leave the predicted share free even with no blanks yet.
+                const auto spare=Reserve484::unit*s.plan484.allocated;
+                if(s.bytes+spare+256_KB>16_MB)return;
+            }
+            double best=0;
+            for(size_t k=0;k<s.shapes.size();++k) {
+                auto& x=s.shapes[k];
+                if(x.cooldown){--x.cooldown;continue;}
+                if(x.demand<3 || x.ready.size()+x.blank.size()>=std::min(144u,2+x.demand/2))continue;
+                // Recent misses take priority. Keep fallback shapes in the mix.
+                const double score=double(std::min(x.demand,512u)+x.misses475*16u)/(x.ready.size()+1);
+                if(score>best){j=k;best=score;}
+            }
+            if (!best) return;
+            info=s.shapes[j].recipe;
+            skip=s.shapes[j].skip;
+        }
+        const auto start475=Clock::now();
+        std::unique_ptr<Image> spare;
+        {
+            struct Reset { ~Reset(){xs_speculative=false;} } reset;
+            xs_speculative=true;
+            spare=std::make_unique<Image>(instance,runtime,slots,info,skip);
+        }
+        std::scoped_lock guard{s.lock};
+        if(!spare->backing || !spare->backing->image){
+            s.refill+=std::chrono::milliseconds(200);s.shapes[j].cooldown=12;++s.failed;return;
+        }
+        const u64 cost=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start475).count();
+        ++s.made475;s.us475+=cost;s.max475=std::max(s.max475,cost);
+        if(s.shapes[j].misses475)--s.shapes[j].misses475;
+        if(cost>600)s.pause475=Clock::now()+std::chrono::milliseconds(120);
+        ++s.fills;++s.count;s.bytes+=spare->GetHostImageSize();
+        s.shapes[j].ready.push_back(std::move(spare));
+    }
 }
 
 void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
@@ -197,6 +638,14 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
         VkMemoryRequirements requirements{};
         api.vkGetImageMemoryRequirements(vma_info.device, created, &requirements);
         VmaAllocationCreateInfo plain = ci;
+        if (xs_speculative && bb_image_shareable && requirements.size>256_KB &&
+            Ahead483::mode.load(std::memory_order_relaxed)==3){
+            // Decline before binding or recording the first clear. The active
+            // renderer must never drop an image with commands in flight.
+            api.vkDestroyImage(vma_info.device,created,nullptr);
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        if (xs_speculative) plain.flags |= VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
         plain.usage = VMA_MEMORY_USAGE_UNKNOWN; // the AUTO usages need vmaCreateImage
         plain.preferredFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         VmaAllocation memory{};
@@ -216,6 +665,7 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
         return VK_SUCCESS;
     };
     VkResult result = create(alloc_ci);
+    if (xs_speculative && result!=VK_SUCCESS) return;
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
         // bbport: VRAM full (6 GB cards, high resolutions). Past the budget the driver keeps the
         // image in system memory, which is slower but no crash.
@@ -293,15 +743,36 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
         .usage = usage_flags,
         .flags = flags,
     };
-    auto image_format_properties =
-        instance.GetPhysicalDevice().getImageFormatProperties2(format_info);
+    // A physical device query depends on format, type, tiling, usage
+    // and create flags. Cache successful results with no extension chain.
+    const auto physical=instance.GetPhysicalDevice();
+    const auto query_format=[&] {
+        using Result=decltype(physical.getImageFormatProperties2(format_info));
+        struct Entry {
+            vk::PhysicalDevice device;
+            vk::PhysicalDeviceImageFormatInfo2 key;
+            Result result;
+        };
+        static thread_local std::vector<Entry> cache;
+        static thread_local u64 generation=0;
+        const auto epoch=xs_format_epoch.load(std::memory_order_relaxed);
+        if (generation!=epoch) {cache.clear();generation=epoch;}
+        if(format_info.pNext) return physical.getImageFormatProperties2(format_info);
+        for(const auto& entry:cache)
+            if(entry.device==physical && entry.key==format_info)return entry.result;
+        auto result=physical.getImageFormatProperties2(format_info);
+        if(result.result==vk::Result::eSuccess && !result.value.pNext && cache.size()<64)
+            cache.push_back({physical,format_info,result});
+        return result;
+    };
+    auto image_format_properties=query_format();
     // bbport: storage usage is speculative (see ImageUsageFlags). Drivers that refuse it for a
     // format (AMD's Windows driver for BC6H) get the image without it: creating the unsupported
     // combination anyway loses the device a few frames later.
     if (image_format_properties.result == vk::Result::eErrorFormatNotSupported &&
         (usage_flags & vk::ImageUsageFlagBits::eStorage)) {
         format_info.usage = usage_flags & ~vk::ImageUsageFlagBits::eStorage;
-        image_format_properties = instance.GetPhysicalDevice().getImageFormatProperties2(format_info);
+        image_format_properties = query_format();
         if (image_format_properties.result == vk::Result::eSuccess) {
             usage_flags = format_info.usage;
             format_features = FormatFeatureFlags(usage_flags);
@@ -335,6 +806,7 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
         .initialLayout = vk::ImageLayout::eUndefined,
     };
 
+    if(XsTake(*this,image_ci,host_skip)){stats476.ready.fetch_add(1,std::memory_order_relaxed);return;}
     backing = &backing_images.emplace_back();
     backing->num_samples = info.num_samples;
     backing->image = UniqueImage{instance.GetDevice(), instance.GetAllocator()};
@@ -345,8 +817,26 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     }();
     bb_image_shareable = info.props.is_block && (info.resources.layers <= 1 || bb_share_layered);
     const bool bb_layered_shared = bb_image_shareable && info.resources.layers > 1;
-    backing->image.Create(image_ci);
+    if(!host_skip && !info.props.is_block && info.num_samples==1 && Take458(backing->image,*runtime,image_ci))return;
+    // Only recycle when the original zero buffer exists. No stale texels
+    // are exposed if initialization could not allocate the clear source.
+    static std::atomic<bool> zeroReady472{false};
+    const bool eligible=!xs_speculative && bb_image_shareable && zeroReady472.load(std::memory_order_acquire);
+    if(eligible && Returned472().take(*runtime,backing->image,image_ci))
+        stats476.recycled.fetch_add(1,std::memory_order_relaxed);
+    else if(eligible && Take476(*runtime,backing->image,image_ci))
+        stats476.blank.fetch_add(1,std::memory_order_relaxed);
+    else if(xs_speculative)backing->image.Create(image_ci);
+    else {
+        const auto t=std::chrono::steady_clock::now();
+        backing->image.Create(image_ci);
+        const u64 us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-t).count();
+        const bool bc=eligible && Shape472(image_ci);
+        (bc ? stats476.cold : stats476.other).fetch_add(1,std::memory_order_relaxed);
+        (bc ? stats476.coldUs : stats476.otherUs).fetch_add(us,std::memory_order_relaxed);
+    }
     bb_image_shareable = false;
+    if (!backing->image && xs_speculative) return;
     if (info.props.is_block && info.resources.layers > 1) {
         static std::atomic<int> placement_lines{0};
         if (placement_lines.fetch_add(1) < 600) {
@@ -406,11 +896,19 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
             std::vector<vk::BufferImageCopy> copies;
             if (!by_clear) {
                 const vk::Extent3D extent = image_ci.extent;
+                const auto block = vk::blockExtent(image_ci.format);
+                const auto blockBytes = vk::blockSize(image_ci.format);
                 for (u32 level = 0; level < image_ci.mipLevels; ++level) {
+                    // All bytes in this source are zero. A different stride is safe
+                    // for each mip as long as the entire region fits in the buffer.
+                    const auto layout = XsTransfer::Plan(std::max(extent.width >> level, 1u),
+                        std::max(extent.height >> level, 1u), std::max(extent.depth >> level, 1u),
+                        image_ci.arrayLayers, blockBytes, block[0], block[1]);
+                    const bool padded = block[2] == 1 && layout.size && layout.size <= kZeroBytes;
                     copies.push_back(vk::BufferImageCopy{
                         .bufferOffset = 0,
-                        .bufferRowLength = 0,
-                        .bufferImageHeight = 0,
+                        .bufferRowLength = padded ? layout.row : 0u,
+                        .bufferImageHeight = padded ? layout.height : 0u,
                         .imageSubresource{aspect_mask, level, 0, image_ci.arrayLayers},
                         .imageOffset{0, 0, 0},
                         .imageExtent{std::max(extent.width >> level, 1u), std::max(extent.height >> level, 1u),
@@ -418,7 +916,11 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
                     });
                 }
             }
-            scheduler.Record([image = GetImage(), range, depth, by_clear, fill_now, copies = std::move(copies),
+            // Restrict elision to local, single-layer BC textures. The first
+            // use of the global zero buffer and all speculative work stay intact.
+            const auto ticket480=eligible && !fill_now && !by_clear && Shape472(image_ci) &&
+                scheduler.IsRecordingDeferred()?First480::arm(image_uid):0;
+            scheduler.Record([ticket480,image = GetImage(), range, depth, by_clear, fill_now, copies = std::move(copies),
                               zero = vk::Buffer{zero_buffer}](vk::CommandBuffer cmdbuf) {
                 if (fill_now) {
                     cmdbuf.fillBuffer(zero, 0, VK_WHOLE_SIZE, 0);
@@ -447,7 +949,8 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
                     .pImageMemoryBarriers = &barrier,
                 });
                 if (!by_clear) {
-                    cmdbuf.copyBufferToImage(zero, image, vk::ImageLayout::eTransferDstOptimal, copies);
+                    if(!First480::omit(ticket480))
+                        cmdbuf.copyBufferToImage(zero, image, vk::ImageLayout::eTransferDstOptimal, copies);
                 } else if (depth) {
                     cmdbuf.clearDepthStencilImage(image, vk::ImageLayout::eTransferDstOptimal,
                                                   vk::ClearDepthStencilValue{0.0f, 0u}, range);
@@ -456,6 +959,7 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
                                            vk::ClearColorValue{}, range);
                 }
             });
+            if(fill_now)zeroReady472.store(true,std::memory_order_release);
             backing->state = State{
                 .pl_stage = vk::PipelineStageFlagBits2::eAllTransfer,
                 .access_mask = vk::AccessFlagBits2::eTransferWrite,
@@ -471,7 +975,11 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
                           info.resources.layers, info.resources.levels, info.num_samples);
 }
 
-Image::~Image() = default;
+static void BbTwinsRelease(Image& image); // audit 2026-12-05
+Image::~Image() {
+    if(info.props.is_block)First480::use(image_uid);
+    BbTwinsRelease(*this);
+}
 
 // XStation 2026-11-21 (twin.py in Bloodborne-AllocFallback-20261121): see there.
 thread_local bool bb_twin_allowed = false;
@@ -524,6 +1032,8 @@ struct BbTwin {
 };
 std::mutex bb_twin_lock;
 std::map<std::pair<u64, int>, BbTwin> bb_twins; // (image uid, view format)
+std::set<VkImageView> bb_twin_views;         // audit 2026-12-05: views of twins (BbIsTwinView)
+std::atomic<u32> bb_twin_live{0};
 } // namespace
 
 // The twin's view, after recording the copy of this image's bits into it; nullptr: no twin (the caller goes on).
@@ -535,17 +1045,26 @@ static ImageView* BbTwinView(Image& source, const ImageViewInfo& view_info) {
     u32 texel = 0;
     BbTwinFamily(view_info.format, texel);
     if (it == bb_twins.end()) {
-        if (bb_twins.size() >= 64) {
+        if (bb_twins.size() >= 256) { // audit 2026-12-05: was 64, and twins were never freed
+            static std::atomic<bool> noted{false};
+            if (!noted.exchange(true)) {
+                std::printf("Image twin: 256 twins live; further views use the image's own format\n");
+            }
             return nullptr;
         }
         vk::DeviceSize bytes = 0;
         for (u32 level = 0; level < ci.mipLevels; ++level) {
-            bytes += vk::DeviceSize(std::max(ci.extent.width >> level, 1u)) * std::max(ci.extent.height >> level, 1u) *
-                     std::max(ci.extent.depth >> level, 1u) * ci.arrayLayers * texel;
+            const auto layout = XsTransfer::Plan(std::max(ci.extent.width >> level, 1u),
+                std::max(ci.extent.height >> level, 1u), std::max(ci.extent.depth >> level, 1u),
+                ci.arrayLayers, texel);
+            if (!layout.size || layout.size > UINT64_MAX - bytes - 65535) return nullptr;
+            bytes += layout.size;
         }
         bytes = (bytes + 0xffff) & ~vk::DeviceSize(0xffff);
         BbTwin twin;
         ImageInfo twin_info = source.info;
+        // Mirror physical capacity even before the guest requests the last mip.
+        twin_info.resources.levels=ci.mipLevels+u32(source.usage.host_skip);
         twin_info.pixel_format = view_info.format;
         twin.image = std::make_unique<Image>(source.runtime->GetInstance(), *source.runtime, *source.slot_image_views,
                                              twin_info, u32(source.usage.host_skip));
@@ -565,11 +1084,15 @@ static ImageView* BbTwinView(Image& source, const ImageViewInfo& view_info) {
             return nullptr;
         }
         twin.bytes = bytes;
+        const auto pitch = XsTransfer::Plan(ci.extent.width, ci.extent.height, ci.extent.depth, ci.arrayLayers, texel);
+        std::printf("XsTwin225 width=%u height=%u pitch=%u bytes=%llu\n",
+                    ci.extent.width, ci.extent.height, pitch.row*texel, (unsigned long long)bytes);
         std::printf("Image twin: %s reads of a %s image %ux%u go through a copy\n",
                     vk::to_string(view_info.format).c_str(), vk::to_string(ci.format).c_str(), ci.extent.width,
                     ci.extent.height);
         std::fflush(stdout);
         it = bb_twins.emplace(key, std::move(twin)).first;
+        ++bb_twin_live;
     }
     BbTwin& twin = it->second;
     Image& target = *twin.image;
@@ -584,23 +1107,23 @@ static ImageView* BbTwinView(Image& source, const ImageViewInfo& view_info) {
     }
     std::vector<vk::BufferImageCopy> copies;
     vk::DeviceSize offset = 0;
-    for (u32 level = 0; level < ci.mipLevels; ++level) {
+    const u32 visible=source.info.resources.levels-u32(source.usage.host_skip);
+    for (u32 level = 0; level < std::min(visible,ci.mipLevels); ++level) {
         const vk::Extent3D extent{std::max(ci.extent.width >> level, 1u), std::max(ci.extent.height >> level, 1u),
                                   std::max(ci.extent.depth >> level, 1u)};
+        const auto layout = XsTransfer::Plan(extent.width, extent.height, extent.depth,
+                                             ci.arrayLayers, texel);
+        if (!layout.size || layout.size > UINT64_MAX - offset) return nullptr;
         copies.push_back(vk::BufferImageCopy{
             .bufferOffset = offset,
-            .bufferRowLength = 0,
-            .bufferImageHeight = 0,
+            .bufferRowLength = layout.row,
+            .bufferImageHeight = layout.height,
             .imageSubresource{vk::ImageAspectFlagBits::eColor, level, 0, ci.arrayLayers},
             .imageOffset{0, 0, 0},
             .imageExtent = extent,
         });
-        offset += (vk::DeviceSize(extent.width) * extent.height * extent.depth * ci.arrayLayers * texel + 511) &
-                  ~vk::DeviceSize(511);
-        if (offset > twin.bytes) {
-            copies.pop_back();
-            break;
-        }
+        offset += layout.size;
+        if (offset > twin.bytes) return nullptr;
     }
     runtime.GetScheduler().Record([src = source.GetImage(), dst = target.GetImage(), buffer = vk::Buffer{twin.buffer},
                                    copies](vk::CommandBuffer cmdbuf) {
@@ -625,7 +1148,140 @@ static ImageView* BbTwinView(Image& source, const ImageViewInfo& view_info) {
         runtime.FlushBarriers();
     }
     ImageViewInfo twin_view = view_info;
-    return &target.FindView(twin_view, false);
+    ImageView& found = target.FindView(twin_view, false);
+    bb_twin_views.insert(VkImageView(*found.image_view)); // under bb_twin_lock
+    return &found;
+}
+
+// audit 2026-12-05: an image's twins go with it. Runs from the texture cache's deferred delete (the GPU is done
+// with the image, and so with the copies made from it).
+static void BbTwinsRelease(Image& image) {
+    if (!bb_twin_live.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::vector<BbTwin> gone;
+    {
+        std::scoped_lock lock{bb_twin_lock};
+        for (auto it = bb_twins.begin(); it != bb_twins.end();) {
+            if (it->first.first != image.image_uid) {
+                ++it;
+                continue;
+            }
+            BbTwin& twin = it->second;
+            if (twin.image) {
+                for (auto& backing : twin.image->backing_images) {
+                    for (const ImageViewId id : backing.image_view_ids) {
+                        bb_twin_views.erase(VkImageView(*(*twin.image->slot_image_views)[id].image_view));
+                        twin.image->slot_image_views->erase(id);
+                    }
+                    backing.image_view_ids.clear();
+                }
+            }
+            gone.push_back(std::move(twin));
+            it = bb_twins.erase(it);
+            --bb_twin_live;
+        }
+    }
+    for (BbTwin& twin : gone) {
+        if (twin.buffer) {
+            vmaDestroyBuffer(image.runtime->GetInstance().GetAllocator(), twin.buffer, twin.allocation);
+        }
+        twin.image.reset();
+    }
+    if (!gone.empty()) { // audit round 3: proof that twins go with their image
+        static std::atomic<int> noted{0};
+        if (noted.fetch_add(1) < 32) {
+            std::printf("Image twin: freed %zu copy twin(s) with image %#llx; %d live\n",
+                        gone.size(), (unsigned long long)image.info.guest_address, int(bb_twin_live.load()));
+            std::fflush(stdout);
+        }
+    }
+}
+
+// audit 2026-12-05 (audit_carry.py): the bits of `source` into `target` (same shape and bytes per texel), through
+// a temporary buffer released after the GPU is done with it. False: not the same shape (nothing recorded).
+bool BbCopyBits(Image& source, Image& target) {
+    const vk::ImageCreateInfo& ci = source.backing->image.image_ci;
+    const vk::ImageCreateInfo& tci = target.backing->image.image_ci;
+    if (tci.extent != ci.extent || (target.info.resources.levels-u32(target.usage.host_skip)) != (source.info.resources.levels-u32(source.usage.host_skip)) || tci.arrayLayers != ci.arrayLayers ||
+        ci.samples != vk::SampleCountFlagBits::e1 || tci.samples != vk::SampleCountFlagBits::e1) {
+        return false;
+    }
+    u32 texel = 0, target_texel = 0;
+    BbTwinFamily(ci.format, texel);
+    BbTwinFamily(tci.format, target_texel);
+    if (!texel || texel != target_texel) {
+        return false;
+    }
+    std::vector<vk::BufferImageCopy> copies;
+    vk::DeviceSize offset = 0;
+    const u32 visible=source.info.resources.levels-u32(source.usage.host_skip);
+    for (u32 level = 0; level < std::min(visible,ci.mipLevels); ++level) {
+        const vk::Extent3D extent{std::max(ci.extent.width >> level, 1u), std::max(ci.extent.height >> level, 1u),
+                                  std::max(ci.extent.depth >> level, 1u)};
+        const auto layout = XsTransfer::Plan(extent.width, extent.height, extent.depth,
+                                             ci.arrayLayers, texel);
+        if (!layout.size || layout.size > UINT64_MAX - offset) return false;
+        copies.push_back(vk::BufferImageCopy{
+            .bufferOffset = offset,
+            .bufferRowLength = layout.row,
+            .bufferImageHeight = layout.height,
+            .imageSubresource{vk::ImageAspectFlagBits::eColor, level, 0, ci.arrayLayers},
+            .imageOffset{0, 0, 0},
+            .imageExtent = extent,
+        });
+        offset += layout.size;
+    }
+    auto& runtime = *source.runtime;
+    const VmaAllocator allocator = runtime.GetInstance().GetAllocator();
+    const VkBufferCreateInfo buffer_ci{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = offset,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    };
+    const VmaAllocationCreateInfo alloc_ci{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VmaAllocation allocation = VK_NULL_HANDLE;
+    if (vmaCreateBuffer(allocator, &buffer_ci, &alloc_ci, &buffer, &allocation, nullptr) != VK_SUCCESS) {
+        return false;
+    }
+    runtime.GetScheduler().EndRendering();
+    bool flush = runtime.Transit(&source, vk::ImageLayout::eTransferSrcOptimal,
+                                 vk::PipelineStageFlagBits2::eAllTransfer, vk::AccessFlagBits2::eTransferRead);
+    flush |= runtime.Transit(&target, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eAllTransfer,
+                             vk::AccessFlagBits2::eTransferWrite);
+    if (flush) {
+        runtime.FlushBarriers();
+    }
+    runtime.GetScheduler().Record([src = source.GetImage(), dst = target.GetImage(), staging = vk::Buffer{buffer},
+                                   copies](vk::CommandBuffer cmdbuf) {
+        cmdbuf.copyImageToBuffer(src, vk::ImageLayout::eTransferSrcOptimal, staging, copies);
+        const vk::BufferMemoryBarrier2 written{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = staging,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &written});
+        cmdbuf.copyBufferToImage(staging, dst, vk::ImageLayout::eTransferDstOptimal, copies);
+    });
+    runtime.GetScheduler().DeferOperation([allocator, buffer, allocation] {
+        vmaDestroyBuffer(allocator, buffer, allocation);
+    });
+    return true;
+}
+
+bool BbIsTwinView(VkImageView view) {
+    if (!bb_twin_live.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    std::scoped_lock lock{bb_twin_lock};
+    return bb_twin_views.contains(view);
 }
 
 ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_samples) {
@@ -656,11 +1312,13 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
 void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
                         vk::PipelineStageFlags2 dst_stage,
                         std::optional<SubresourceRange> subres_range) {
+    if(info.props.is_block)First480::use(image_uid);
     auto& last_state = backing->state;
     auto& subresource_states = backing->subresource_states;
     // bbport (2026-10-28): reduced texture detail. Ranges come in guest levels; the Vulkan image
     // has host_skip fewer (a guest level it leaves out is its finest level).
-    const SubresourceExtent resources{info.resources.levels - usage.host_skip,
+    // Include reserved native levels in barrier state even before guest exposure.
+    const SubresourceExtent resources{backing->image.image_ci.mipLevels,
                                       info.resources.layers};
     if (usage.host_skip && subres_range) {
         const u32 skip = usage.host_skip;

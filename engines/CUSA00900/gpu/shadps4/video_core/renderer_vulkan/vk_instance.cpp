@@ -14,6 +14,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "queue429.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
 #include <vk_mem_alloc.h>
@@ -463,10 +464,16 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    static constexpr std::array queue_priorities = {1.0f};
+    // 0.1.4.429: with a second graphics queue the driver presents from a queue of its own.
+    const float priority429 = Queue429::Normal() ? 0.0f : 1.0f;
+    const std::array queue_priorities = {priority429, priority429};
+    const u32 queues429 =
+        Queue429::Two() && family_properties[queue_family_index].queueCount >= 2 ? 2u : 1u;
+    std::printf("XsQueue429 queues=%u family=%u has=%u priority=%s\n", queues429, queue_family_index,
+                family_properties[queue_family_index].queueCount, priority429 > 0.5f ? "high" : "normal");
     const vk::DeviceQueueCreateInfo queue_info = {
         .queueFamilyIndex = queue_family_index,
-        .queueCount = static_cast<u32>(queue_priorities.size()),
+        .queueCount = queues429,
         .pQueuePriorities = queue_priorities.data(),
     };
 

@@ -108,6 +108,8 @@ public:
     /// Processes the fault buffer.
     void ProcessFaultBuffer();
     void ReleaseUnmappedArenas(VAddr address, u64 size);
+    void AuditReleaseQueuedUnmaps(); // audit 2026-12-05: GPU thread
+    void AuditReleaseUnmapped(VAddr address, u64 size);
     void CollectUnmappedArenas();
     void ReportMemoryProfile() const;
     /// Call only after a complete draw/dispatch has consumed all resolved bindings.

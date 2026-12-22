@@ -13,7 +13,7 @@ Install Visual Studio 2022 C++/UWP tools and Windows SDK 10.0.19041 or newer. Th
 Install MSYS2 CLANG64. In its CLANG64 shell install the build packages:
 
 ```sh
-pacman -S --needed mingw-w64-clang-x86_64-{clang,cmake,ninja,pkgconf,vulkan-headers,vulkan-loader,glslang,fmt,boost,tsl-robin-map,vulkan-memory-allocator,xxhash,SDL3,ffmpeg,zydis,protobuf,nlohmann-json,openssl,zlib,miniupnpc}
+pacman -S --needed mingw-w64-clang-x86_64-{clang,cmake,ninja,pkgconf,vulkan-headers,vulkan-loader,glslang,fmt,boost,tsl-robin-map,vulkan-memory-allocator,xxhash,SDL3,ffmpeg,zydis,protobuf,nlohmann-json,openssl,zlib,lz4,miniupnpc}
 ```
 
 The exact installed development package versions are recorded in `engines/CLANG64-PACKAGES.lock.txt`; the command above selects packages from your configured MSYS2 repositories and does not promise those historical versions remain available. These libraries are standard external build dependencies, not privately supplied XStation runtime binaries.
@@ -71,6 +71,12 @@ Version 0.1.4.80 includes Bloodborne runtime source updates for layered compress
 
 `engines/manifest.json` records the older installed binary hashes for provenance. Fresh builds use the exported sources and a new build recipe, without private PGO profiles, so byte equality or identical performance with those binaries is not claimed. Build success is separate from full-game compatibility. Nothing is deployed to Xbox automatically.
 
-Upstream source notices remain in the snapshots, including bbport/shadPS4, FSR/AMD, ImGui, LibAtrac9, miniz and other components. Mesa retains its own licenses; local changes are identified by the source override manifests. The dynamic toolchain dependencies also have their own terms and corresponding-source obligations where applicable. Creating this private source repository is not a certification of a future binary release.
+Upstream source notices remain in the snapshots, including bbport/shadPS4, FSR/AMD, ImGui, LibAtrac9, miniz and other components. Mesa retains its own licenses; local changes are identified by the source override manifests. The dynamic toolchain dependencies also have their own terms and corresponding-source obligations where applicable.
 
-Local validation results and rebuilt component hashes are recorded in [BUILD-VALIDATION.json](BUILD-VALIDATION.json). All five title DLLs and Mesa variants compiled, and the resulting MSIX was inspected for the ten matching x64 DLLs and three metadata file hashes. The test package used the locally supplied Bloodborne patch input. This was a build/package check, not a new gameplay run.
+Historical validation results and rebuilt component hashes are recorded in [BUILD-VALIDATION.json](BUILD-VALIDATION.json). All five title DLLs and Mesa variants compiled, and the resulting MSIX was inspected for the ten matching x64 DLLs and three metadata file hashes. The test package used the locally supplied Bloodborne patch input. This was a build/package check, not a new gameplay run.
+
+## Bloodborne 0.1.4.504
+
+The runtime build uses zlib-ng 2.3.3 and the bundled FidelityFX frame generation backend. CMake downloads the hash-checked zlib-ng archive on first configuration. For an offline build set FETCHCONTENT_SOURCE_DIR_XSTATION_ZLIBNG to an existing copy of the extracted sources.
+
+The optional -Bloodborne720pPatchFile argument to build-all.ps1 and stage-runtimes.ps1 supplies the separate 720p profile. The existing -BloodbornePatchFile argument supplies the default and 540p profiles. These files remain local inputs.

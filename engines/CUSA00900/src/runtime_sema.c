@@ -15,7 +15,7 @@
 typedef struct Waiter {
     int32_t need, result;
     int done;
-    pthread_cond_t event;
+    pthread_cond_t *event; /* audit 2026-12-05: the waiting thread's own, made once */
     struct Waiter *next;
 } Waiter;
 typedef struct Sema {
@@ -76,7 +76,35 @@ static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
     pthread_mutex_unlock(&lock);
     return 0;
 }
+/* audit 2026-12-05: each thread makes its condition variable once, outside the semaphore lock (it was made and
+ * destroyed under the global lock at every blocking wait, and the memory-limit retry held that lock up to 5 s). */
+static __thread pthread_cond_t *thread_event;
+static pthread_key_t thread_event_key;
+static pthread_once_t thread_event_once=PTHREAD_ONCE_INIT;
+static void thread_event_free(void *p) { pthread_cond_destroy((pthread_cond_t *)p); free(p); }
+static void thread_event_key_make(void) { host_check(pthread_key_create(&thread_event_key,thread_event_free)); }
+static void thread_event_make(void) {
+    pthread_once(&thread_event_once,thread_event_key_make);
+    pthread_condattr_t attr;
+    host_check(pthread_condattr_init(&attr));
+    host_check(pthread_condattr_setclock(&attr,WAIT_CLOCK));
+    pthread_cond_t *event=NULL;
+    for (unsigned waited=0;;waited+=5) {
+        /* at the app memory limit, wait for transient GPU memory to be released instead of stopping */
+        int e=ENOMEM;
+        if (!event) event=malloc(sizeof(*event));
+        if (event) e=pthread_cond_init(event,&attr);
+        if (!e) break;
+        if ((e!=ENOMEM && e!=EAGAIN) || waited>=5000) host_check(e);
+        if (!waited) fputs("Runtime: semaphore wait at the app memory limit; retrying\n",stderr);
+        Sleep(5);
+    }
+    host_check(pthread_condattr_destroy(&attr));
+    pthread_setspecific(thread_event_key,event);
+    thread_event=event;
+}
 static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) {
+    if (block && !thread_event) thread_event_make();
     pthread_mutex_lock(&lock);
     Sema *s=find(id);
     int32_t result=0;
@@ -88,28 +116,28 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
     else {
         /* Priority-ordered semaphores (attr 2) are served FIFO: there is no
            PS4 priority scheduler, host threads run at equal priority. */
-        if (getenv("BB_TRACE_SEMA")) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
-        Waiter w={.need=need};
+        static int trace_sema=-1; if (trace_sema<0) trace_sema=getenv("BB_TRACE_SEMA")!=NULL; /* audit 2026-12-05 */
+        if (trace_sema) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
+        Waiter w={.need=need,.event=thread_event};
+#if 0 /* audit 2026-12-05: thread_event_make */
         pthread_condattr_t attr;
-        host_check(pthread_condattr_init(&attr));
-        host_check(pthread_condattr_setclock(&attr,WAIT_CLOCK));
         for (unsigned waited=0;;waited+=5) {
             /* bbport (2026-10-28): at the app memory limit, wait for transient GPU memory to be
              * released instead of stopping (the semaphore lock is held: nothing was queued). */
             const int e=pthread_cond_init(&w.event,&attr);
             if (!e) break;
-            if (e!=ENOMEM || waited>=5000) host_check(e);
+            if ((e!=ENOMEM && e!=EAGAIN) || waited>=5000) host_check(e); /* audit 2026-12-05: EAGAIN too */
             if (!waited) fputs("Runtime: semaphore wait at the app memory limit; retrying\n",stderr);
             Sleep(5);
         }
-        host_check(pthread_condattr_destroy(&attr));
+#endif
         Waiter **tail=&s->first;
         while (*tail) tail=&(*tail)->next;
         *tail=&w; ++s->active;
         uint64_t deadline=timeout ? now_ns()+(uint64_t)*timeout*1000 : 0;
         struct timespec end={.tv_sec=(time_t)(deadline/1000000000),.tv_nsec=(long)(deadline%1000000000)};
         while (!w.done) {
-            int e=timeout ? pthread_cond_timedwait(&w.event,&lock,&end) : pthread_cond_wait(&w.event,&lock);
+            int e=timeout ? pthread_cond_timedwait(w.event,&lock,&end) : pthread_cond_wait(w.event,&lock);
             if (e==ETIMEDOUT && !w.done) {
                 Waiter **p=&s->first;
                 while (*p!=&w) p=&(*p)->next;
@@ -122,7 +150,6 @@ static int32_t wait_count(uint32_t id,int32_t need,uint32_t *timeout,int block) 
             uint64_t now=now_ns();
             *timeout=result ? 0 : (uint32_t)(now>=deadline ? 0 : (deadline-now)/1000);
         }
-        host_check(pthread_cond_destroy(&w.event));
         if (!--s->active && s->deleted) free(s);
     }
     pthread_mutex_unlock(&lock);
@@ -143,7 +170,7 @@ static ABI int32_t sem_signal(uint32_t id,int32_t count) {
             Waiter *w=*p;
             if (w->need>s->count) { p=&w->next; continue; }
             s->count-=w->need; *p=w->next; w->done=1;
-            host_check(pthread_cond_signal(&w->event));
+            host_check(pthread_cond_signal(w->event));
         }
     }
     pthread_mutex_unlock(&lock);
@@ -154,7 +181,7 @@ static int32_t wake_all(Sema *s,int32_t result) {
     while (s->first) {
         Waiter *w=s->first; s->first=w->next;
         w->result=result; w->done=1; ++count;
-        host_check(pthread_cond_signal(&w->event));
+        host_check(pthread_cond_signal(w->event));
     }
     return count;
 }
@@ -206,4 +233,3 @@ void runtime_sema_report(void) {
            created,deleted,acquired,signaled,timed_out);
     pthread_mutex_unlock(&lock);
 }
-

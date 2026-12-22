@@ -364,14 +364,21 @@ static int commit_file(const File *f) {
     close(f->host);
 #ifdef _WIN32
     /* POSIX rename replaces the old file in one step; MoveFileEx does with REPLACE_EXISTING. */
-    if (!e && !MoveFileExA(f->temp,f->commit,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
-        e=compat_errno_from_win32(GetLastError());
+    if (!e) { /* audit 2026-12-05: retry; a failed rename used to delete the new save */
+        for (int attempt=0;;++attempt) {
+            if (MoveFileExA(f->temp,f->commit,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) { e=0; break; }
+            e=compat_errno_from_win32(GetLastError());
+            if (attempt>=5) break;
+            Sleep(50*(attempt+1));
+        }
+    }
 #else
     if (!e && rename(f->temp,f->commit)) e=errno;
 #endif
     if (e) {
-        fprintf(stderr,"Runtime: save file %s not replaced (%s); the old one is kept\n",f->path,strerror(e));
-        unlink(f->temp);
+        /* audit 2026-12-05: the new data stays in its temp file (was deleted) */
+        fprintf(stderr,"Runtime: save file %s not replaced (%s); the old one is kept, the new one is in %s\n",f->path,strerror(e),f->temp);
+        fflush(stderr);
         return -e;
     }
 #ifndef _WIN32
@@ -387,6 +394,7 @@ static int commit_file(const File *f) {
     return 0;
 }
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
+static void xs_stream_open(int,int);
 static int64_t do_open(const char *guest,int flags,int mode) {
     runtime_quit_on_open(guest);
     if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
@@ -459,6 +467,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
         free(commit); free(temp); return -EMFILE;
     }
     files[fd]=(File){.used=1,.host=host,.dir=dir,.commit=commit,.temp=temp};
+    xs_stream_open(fd,host>=0 && !dir && game_path(guest) && !temp && !commit);
     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
     ++opens;
     pthread_mutex_unlock(&lock);
@@ -482,6 +491,7 @@ static int64_t do_close(int fd) {
     File *f=get(fd);
     if (!f) { pthread_mutex_unlock(&lock); return -EBADF; }
     File closed=*f;
+    xs_stream_open(fd,0);
     *f=(File){0};
     pthread_mutex_unlock(&lock);
     free_listing(closed.dir);
@@ -538,12 +548,28 @@ static void touch_for_write(void *buffer,uint64_t size) {
         *b=*b;
     }
 }
+/* ports 2026-12-08 (file_lock, visy 0.8.2 / Jgamrot 1e6fb99): pread/pwrite move the descriptor's file pointer and
+ * put it back; everything that uses the offset takes the descriptor's lock. */
+int bb_port_fix_on(unsigned bit);
+static SRWLOCK port_offset_locks[MAX_FILES];
+static int port_offset_lock(int fd) {
+    static int on=-1;
+    if (on<0) on=bb_port_fix_on(7u); /* BbPortFixes::FileLockBit */
+    if (fd<3 || fd>=MAX_FILES || !on) return 0;
+    AcquireSRWLockExclusive(&port_offset_locks[fd]);
+    return 1;
+}
+static void port_offset_unlock(int fd,int held) { if (held) ReleaseSRWLockExclusive(&port_offset_locks[fd]); }
+#include "pace371.h"
 static int64_t do_read(int fd,void *buffer,uint64_t size) {
+    xs_pace(fd,size);
     int h=host_fd(fd);
     if (h<0) return -EBADF;
     runtime_memory_pager_pin(buffer,size,1);
     touch_for_write(buffer,size);
+    int held=port_offset_lock(fd);
     ssize_t n=host_read(h,buffer,size);
+    { int e=errno; port_offset_unlock(fd,held); errno=e; }
     runtime_memory_pager_pin(buffer,size,-1);
     if (n<0) { if (audio_trace()) printf("Audio trace: read(fd %d, %llu) failed, errno %d\n",fd,(unsigned long long)size,errno); return -errno; }
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
@@ -554,7 +580,9 @@ static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
     if (h<0) return -EBADF;
     runtime_memory_pager_pin(buffer,size,1);
     touch_for_write(buffer,size);
+    int held=port_offset_lock(fd);
     ssize_t n=pread(h,buffer,size,offset);
+    { int e=errno; port_offset_unlock(fd,held); errno=e; }
     runtime_memory_pager_pin(buffer,size,-1);
     if (n<0) { if (audio_trace()) printf("Audio trace: pread(fd %d, %llu @%lld) failed, errno %d\n",fd,(unsigned long long)size,(long long)offset,errno); return -errno; }
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
@@ -565,7 +593,9 @@ static int64_t do_write(int fd,const void *buffer,uint64_t size) {
     if (h<0) return -EBADF;
     runtime_memory_pager_pin(buffer,size,1);
     touch_for_read(buffer,size);
+    int held=port_offset_lock(fd);
     ssize_t n=host_write(h,buffer,size);
+    { int e=errno; port_offset_unlock(fd,held); errno=e; }
     runtime_memory_pager_pin(buffer,size,-1);
     if (n<0) return -errno;
     __atomic_add_fetch(&writes,1,__ATOMIC_RELAXED);
@@ -576,7 +606,9 @@ static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset)
     if (h<0) return -EBADF;
     runtime_memory_pager_pin(buffer,size,1);
     touch_for_read(buffer,size);
+    int held=port_offset_lock(fd);
     ssize_t n=pwrite(h,buffer,size,offset);
+    { int e=errno; port_offset_unlock(fd,held); errno=e; }
     runtime_memory_pager_pin(buffer,size,-1);
     return n<0 ? -errno : n;
 }
@@ -589,8 +621,11 @@ static int64_t do_lseek(int fd,int64_t offset,int whence) {
         if (whence==0 && offset>=0) { f->position=(size_t)offset; return offset; }
         return -EINVAL;
     }
+    int held=port_offset_lock(fd);
     int64_t r=host_lseek(f->host,offset,whence);
-    return r<0 ? -errno : r;
+    int e=errno;
+    port_offset_unlock(fd,held);
+    return r<0 ? -e : r;
 }
 static int64_t do_fstat(int fd,GuestStat *out) {
     int h=host_fd(fd);
@@ -774,4 +809,3 @@ void runtime_file_report(void) {
     printf("Runtime: files opened=%zu, reads=%zu (%llu bytes), writes=%zu, not found=%zu\n",
            opens,reads,(unsigned long long)bytes_read,writes,missing);
 }
-

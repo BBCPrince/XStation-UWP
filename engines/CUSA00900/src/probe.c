@@ -168,8 +168,23 @@ static void describe_address(char *out, size_t size, uintptr_t address) {
 }
 extern void runtime_trace_dump(const char *why) __attribute__((weak));
 static int fatal_reported;
+static volatile DWORD fatal_thread; /* audit 2026-12-05 */
 static LONG fatal_exception(EXCEPTION_POINTERS *info) {
-    if (__atomic_exchange_n(&fatal_reported,1,__ATOMIC_ACQ_REL)) { Sleep(INFINITE); }
+    if (__atomic_exchange_n(&fatal_reported,1,__ATOMIC_ACQ_REL)) {
+        /* audit 2026-12-05: was Sleep(INFINITE), a hang when the report itself faulted */
+        if (fatal_thread!=GetCurrentThreadId()) Sleep(15000);
+        TerminateProcess(GetCurrentProcess(),3);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    fatal_thread=GetCurrentThreadId();
+    { /* audit round 3: a crash in the pipeline cache warm-up rebuilds the cache at the next start */
+        extern volatile int bb_warmup_active; extern wchar_t bb_warmup_uuid_path[];
+        if (bb_warmup_active && bb_warmup_uuid_path[0]) {
+            HANDLE f=CreateFileW(bb_warmup_uuid_path,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+            if (f!=INVALID_HANDLE_VALUE) { static const char zero[16]; DWORD put=0; WriteFile(f,zero,sizeof(zero),&put,NULL); CloseHandle(f); }
+            fprintf(stderr,"Pipeline cache: the warm-up crashed (%s); the cache is rebuilt at the next start\n",f!=INVALID_HANDLE_VALUE ? "id cleared" : "id not cleared");
+        }
+    }
     const EXCEPTION_RECORD *record=info->ExceptionRecord;
     const CONTEXT *c=info->ContextRecord;
     char where[MAX_PATH+64];
@@ -184,6 +199,9 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
             c->Rax,c->Rbx,c->Rcx,c->Rdx,c->Rsi,c->Rdi,c->Rbp,c->Rsp);
     fprintf(stderr,"  r8=%016llx r9=%016llx r10=%016llx r11=%016llx r12=%016llx r13=%016llx r14=%016llx r15=%016llx\n",
             c->R8,c->R9,c->R10,c->R11,c->R12,c->R13,c->R14,c->R15);
+    extern volatile int bb_warmup_active;
+    extern void xs_dump445(void);
+    if (bb_warmup_active) xs_dump445();
     /* Native x64 modules use unwind metadata, not necessarily an RBP chain.
      * Resolve dynamically so crash reporting adds no package imports. */
     HMODULE unwind_module=GetModuleHandleA("ntdll.dll");
@@ -257,7 +275,8 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
         /* Faults in guest code, the loader or the runtime end the process with a report; drivers
          * and system libraries may handle their own exceptions. */
         uintptr_t rip=(uintptr_t)info->ContextRecord->Rip;
-        HMODULE self=GetModuleHandleA(NULL), module=NULL;
+        HMODULE self=NULL, module=NULL; /* audit 2026-12-05: the engine DLL, not XStation.exe */
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCSTR)(uintptr_t)&vectored_fault,&self);
         int ours=(image && rip-(uintptr_t)image<0x20000000) ||
                  (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCSTR)rip,&module) && module==self) ||
                  !module;
@@ -708,6 +727,7 @@ int main(int argc, char **argv) {
     /* The Hunter's Dream backend reads the game's code before the patches change it. */
     bbnet_set_image(image, size);
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
+    { extern void bb_ports_guest_install(unsigned char *image, uint64_t size); bb_ports_guest_install(image, size); } /* ports 2026-12-08 */
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif
@@ -720,6 +740,7 @@ int main(int argc, char **argv) {
             executable_entry = 1;
     }
     if (!executable_entry) fail("entry is not executable");
+    { extern void bb_ports_guest_start(void); bb_ports_guest_start(); } /* ports 2026-12-08 */
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
     if (native_libc) {
         for (uint64_t m=0;m<module_count;++m) {
@@ -770,6 +791,41 @@ int main(int argc, char **argv) {
 #define STALL_THREADS 384
 #define STALL_STACKS 8
 #define STALL_DEPTH 64
+static uintptr_t stall_scan_buf[2048]; /* audit 2026-12-05 round 3: stack scan */
+static uintptr_t stall_scan_rsp;
+typedef struct { uintptr_t lo, hi; } StallCode;
+static StallCode stall_code[24];
+static unsigned stall_code_n;
+static void stall_code_ranges(void) {
+    static const char *const names[]={"bb-uwp-runtime.dll","vulkan_dzn.dll","D3D12Core.dll","d3d12.dll"};
+    stall_code_n=0;
+    for (unsigned m=0;m<sizeof(names)/sizeof(*names);++m) {
+        const uintptr_t base=(uintptr_t)GetModuleHandleA(names[m]);
+        if (!base) continue;
+        const IMAGE_DOS_HEADER *dos=(const IMAGE_DOS_HEADER *)base;
+        const IMAGE_NT_HEADERS64 *nt=(const IMAGE_NT_HEADERS64 *)(base+dos->e_lfanew);
+        const IMAGE_SECTION_HEADER *sec=IMAGE_FIRST_SECTION(nt);
+        for (unsigned i=0;i<nt->FileHeader.NumberOfSections && stall_code_n<sizeof(stall_code)/sizeof(*stall_code);++i)
+            if (sec[i].Characteristics&IMAGE_SCN_MEM_EXECUTE) {
+                stall_code[stall_code_n].lo=base+sec[i].VirtualAddress;
+                stall_code[stall_code_n].hi=base+sec[i].VirtualAddress+sec[i].Misc.VirtualSize;
+                ++stall_code_n;
+            }
+    }
+}
+static int stall_is_code(uintptr_t a) {
+    for (unsigned i=0;i<stall_code_n;++i) if (a>=stall_code[i].lo && a<stall_code[i].hi) return 1;
+    return 0;
+}
+static void stall_scan_append(uintptr_t *pc, volatile unsigned *n, size_t words) {
+    if (*n+1>=STALL_DEPTH) return;
+    pc[(*n)++]=1; /* marker: a stack scan follows */
+    uintptr_t last=0;
+    for (size_t i=0;i<words && *n<STALL_DEPTH;++i) {
+        const uintptr_t a=stall_scan_buf[i];
+        if (a!=last && stall_is_code(a)) { pc[(*n)++]=a; last=a; }
+    }
+}
 typedef struct { uintptr_t pc[STALL_DEPTH]; unsigned depth, count; } StallStack;
 typedef struct { DWORD tid; HANDLE h; uintptr_t teb; ULONGLONG cpu0; unsigned samples, other, failed, faults; StallStack stacks[STALL_STACKS]; } StallThread;
 typedef PRUNTIME_FUNCTION (WINAPI *StallLookup)(DWORD64,PDWORD64,PVOID);
@@ -811,7 +867,8 @@ static void stall_walk(CONTEXT *c, uintptr_t *pc, volatile unsigned *n, uintptr_
         if (sp<lo || sp>=hi) break;
         const int guest=image && (uintptr_t)c->Rip-(uintptr_t)image<0x20000000;
         DWORD64 base=0;
-        PRUNTIME_FUNCTION entry=guest ? NULL : stall_lookup(c->Rip,&base,NULL);
+        /* audit 2026-12-05: no system unwinder while the thread is suspended (it takes loader locks) */
+        (void)guest; (void)base; PRUNTIME_FUNCTION entry=NULL;
         if (entry) {
             PVOID handler=NULL; DWORD64 frame=0;
             stall_unwind(0,base,c->Rip,entry,c,&handler,&frame,NULL);
@@ -845,6 +902,7 @@ static void stall_sample(StallThread *s) {
     uintptr_t pc[STALL_DEPTH];
     volatile unsigned depth=0;
     if (GetThreadContext(s->h,&c)) {
+        stall_scan_rsp=(uintptr_t)c.Rsp; /* audit round 3 */
         /* A bad frame can still make the system unwinder read outside the stack: the probe.c
          * fault handler resumes this thread here instead of ending the game. */
         sigjmp_buf recover;
@@ -856,7 +914,16 @@ static void stall_sample(StallThread *s) {
         }
         runtime_fault_recover=NULL;
     }
+    size_t scan_words=0; /* audit round 3: copy the stack while the thread is held */
+    if (stall_scan_rsp>=lo && stall_scan_rsp<hi) {
+        size_t bytes=(size_t)(hi-stall_scan_rsp);
+        if (bytes>sizeof(stall_scan_buf)) bytes=sizeof(stall_scan_buf);
+        SIZE_T got=0;
+        if (ReadProcessMemory(GetCurrentProcess(),(const void *)stall_scan_rsp,stall_scan_buf,bytes&~(size_t)7,&got)) scan_words=got/8;
+    }
+    stall_scan_rsp=0;
     ResumeThread(s->h);
+    if (depth && scan_words) stall_scan_append(pc,&depth,scan_words);
     if (!depth) { ++s->failed; return; }
     ++s->samples;
     for (unsigned i=0;i<STALL_STACKS;++i) {
@@ -867,6 +934,7 @@ static void stall_sample(StallThread *s) {
     ++s->other;
 }
 static int stall_enumerate(void) {
+    stall_code_ranges(); /* audit round 3: no thread is held here */
     stall_thread_count=0;
     for (int tries=0;;++tries) {
         ULONG need=0;
@@ -925,6 +993,14 @@ static void stall_write(double gap_ms, double detect_ms, unsigned rounds) {
     if (!stall_file && stall_bytes<STALL_FILE_LIMIT) {
         char path[1024];
         snprintf(path,sizeof(path),"%s/stall-samples.txt",runtime_file_user_dir());
+        { /* audit 2026-12-05: the file grew across sessions */
+            static int checked;
+            WIN32_FILE_ATTRIBUTE_DATA fa;
+            if (!checked++ && GetFileAttributesExA(path,GetFileExInfoStandard,&fa) && (fa.nFileSizeHigh || fa.nFileSizeLow>16u*1024*1024)) {
+                char old[1100]; snprintf(old,sizeof(old),"%s/stall-samples.old.txt",runtime_file_user_dir());
+                MoveFileExA(path,old,MOVEFILE_REPLACE_EXISTING);
+            }
+        }
         stall_file=fopen(path,"a");
     }
     const int writing=stall_file && stall_bytes<STALL_FILE_LIMIT;
@@ -996,7 +1072,9 @@ static DWORD WINAPI stall_main(void *unused) {
 }
 void bb_stall_present(void) {
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
-    InterlockedExchange64((volatile LONG64 *)&stall_last_present,now.QuadPart);
+    LONG64 prior=InterlockedExchange64((volatile LONG64 *)&stall_last_present,now.QuadPart);
+    extern void xs_frame223(long long delta);
+    static long long rate; if(!rate){ LARGE_INTEGER v; QueryPerformanceFrequency(&v); rate=v.QuadPart; } xs_frame223(prior ? (now.QuadPart-prior)*1000000LL/rate : 0);
     if (!stall_started && !InterlockedExchange(&stall_started,1)) {
         const char *env=getenv("BB_STALL_SAMPLER");
         if (env && env[0]=='0') return;

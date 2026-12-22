@@ -18,6 +18,8 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 
+#include "upload471.h"
+
 namespace Vulkan {
 
 using VideoCore::MemoryType;
@@ -93,6 +95,24 @@ StagingBufferRef StagingBufferPool::RequestFromRing(Ring& ring, u64 size, u64 al
         }
     }
 
+    // A still-live ring can wrap as soon as its oldest submitted block
+    // completes. Retry it before allocating, never submitting from Request().
+    if (!best && type != MemoryType::HostCached && XsUpload471::enabled()) {
+        XsUpload471::Candidate candidate;
+        if (Window471(candidate) && candidate.tick) {
+            const auto app=BbProcessMemory::Get();
+            if ((!app.app_info_valid || app.available_commit<512_MB) &&
+                XsUpload471::retire(scheduler,candidate.tick)) {
+                if(candidate.kind==u32(type)){
+                    auto& b=ring.blocks[candidate.index];
+                    if(const auto offset=b.buffer->Reserve(size,alignment,false)) {
+                        best=&b;best_offset=*offset;ring.current=candidate.index;
+                        ++XsUpload471::stats.reused;
+                    }
+                }
+            }
+        }
+    }
     if (!best) {
         TrimForAllocationPressure(BLOCK_SIZE);
         best = &ring.blocks.emplace_back(Block{
@@ -138,6 +158,7 @@ StagingBufferRef StagingBufferPool::RequestLarge(u64 size, MemoryType type, bool
     if (!best) {
         // Prefer an existing compatible allocation above. Only discard other
         // completed cached allocations when a new backing allocation is needed.
+        if (type != MemoryType::HostCached && XsUpload471::enabled()) BeforeGrowth471();
         TrimForAllocationPressure(RoundAllocationSize(size));
         best = &cache.emplace_back(LargeBuffer{
             .buffer = std::make_unique<VideoCore::Buffer>(instance, 0, RoundAllocationSize(size),
@@ -258,6 +279,56 @@ void StagingBufferPool::TrimForAllocationPressure(u64 incoming_bytes) {
                     (unsigned long long)(incoming_bytes >> 20),
                     (unsigned long long)(after >> 20));
     }
+}
+
+// One temporary block, no changes to readback or dedicated lifetimes.
+// Never include held storage or another memory type in a reusable ring.
+bool StagingBufferPool::Window471(XsUpload471::Candidate& oldest) const {
+    if (keep_blocks!=1 || ring_grace_frames || allocation_pressure_bytes!=32_MB ||
+        !EmulatorSettings.IsCompactMemoryEnabled())return false;
+    const auto a=u32(MemoryType::HostUncached), b=u32(MemoryType::DeviceLocal);
+    if (!large_caches[a].empty() || !large_caches[b].empty() ||
+        rings[a].blocks.size()+rings[b].blocks.size()!=3)return false;
+    const auto current=scheduler.CurrentTick();
+    for (auto type:{a,b}) {
+        const auto& blocks=rings[type].blocks;
+        if(blocks.size()<=keep_blocks)continue;
+        for(unsigned i=0;i<blocks.size();++i)
+            oldest.consider(blocks[i].buffer->LastTick(),current,type,i);
+    }
+    return true;
+}
+
+void StagingBufferPool::BeforeGrowth471() {
+    XsUpload471::Candidate oldest;
+    if (!Window471(oldest) || !oldest.tick)return;
+    const auto app=BbProcessMemory::Get();
+    if (!app.app_info_valid || app.available_commit<512_MB)
+        XsUpload471::retire(scheduler,oldest.tick);
+    // TrimForAllocationPressure refreshes completion and trims before growth.
+}
+
+bool StagingBufferPool::PaceUpload471(u64 limit,u64 room,bool valid) {
+    using namespace XsUpload471;
+    Candidate oldest;
+    const bool ringsOnly=Window471(oldest);
+    const auto action=plan(limit,UploadAllocatedBytes(),ringsOnly,valid,room,oldest.tick,XsPressure473::enabled());
+    if(action==Action::normal)return false;
+    if(action==Action::submit) {
+        // Safe image boundary, all source/detile commands have been recorded.
+        scheduler.Flush();
+        ++stats.sent;
+        return true;
+    }
+    if(action==Action::overlap) {
+        ++stats.overlap;
+        return true;
+    }
+    if(!retire(scheduler,oldest.tick))return false;
+    ReclaimCompletedUploads();
+    if(UploadPressureBytes()>limit)return false;
+    ++stats.retired;
+    return true;
 }
 
 void StagingBufferPool::PublishStats() const {

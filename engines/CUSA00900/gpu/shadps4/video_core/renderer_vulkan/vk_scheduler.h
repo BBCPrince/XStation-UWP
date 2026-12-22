@@ -788,6 +788,16 @@ public:
         }
     }
 
+    /// Allocate a compound payload once. Enqueue its consumer immediately.
+    /// Keep the same spare room for the callback as ReserveRecordData.
+    void* AllocateRecordPayload(size_t bytes, size_t alignment) {
+        if (!IsRecordingDeferred() || bytes > RecordChunk::Capacity - 1024 - alignment) {
+            return nullptr;
+        }
+        ReserveRecordData(bytes + alignment);
+        return record_chunk->Allocate(bytes, alignment);
+    }
+
     /// Copies `data` into recording storage that lives until the command that uses it has
     /// been recorded (the same chunk). With threaded recording off, returns `data` itself.
     template <typename T>

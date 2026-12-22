@@ -9,12 +9,13 @@
 /// XStation 2026-11-16 (TLOU 2026-11-09): this thread translates shaders with no game behind them (the cache
 /// recipe). A failed assert fails that one shader instead of ending the program.
 thread_local bool g_shader_prebuild_test = false;
+thread_local bool g_cache_load_throws = false; // audit 2026-12-05: cache warm-up of a damaged file
 /// What this thread reads for descriptors and the fetch shader instead of guest memory.
 thread_local const std::vector<unsigned>* g_shader_fake_flat = nullptr;
 thread_local const void* g_shader_fake_fetch = nullptr;
 
 void assert_fail_impl() {
-    if (g_shader_prebuild_test) {
+    if (g_shader_prebuild_test || g_cache_load_throws) {
         throw std::runtime_error("assert while translating a shader with no game");
     }
     std::fflush(stdout);

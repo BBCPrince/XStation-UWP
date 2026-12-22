@@ -5,6 +5,7 @@
 #include "common/number_utils.h"
 #include "video_core/amdgpu/pixel_format.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "bb_port_fixes.h" // ports 2026-12-08
 
 #include <magic_enum/magic_enum.hpp>
 
@@ -782,6 +783,34 @@ static auto surface_format_table = []() constexpr {
 
 vk::Format TrySurfaceFormat(AmdGpu::DataFormat data_format, AmdGpu::NumberFormat num_format) {
     return surface_format_table[GetSurfaceFormatTableIndex(data_format, num_format)];
+}
+
+// ports 2026-12-08 (Supermedo 1.9.8.5, vertex_zero): vertex attributes whose V# has the invalid data format
+// (a zeroed V#, or the null one GetSharp hands out) read nothing in the guest's shader, but became
+// VK_FORMAT_UNDEFINED vertex inputs, which Vulkan does not allow. They get a four-component 32-bit format of
+// their own number class and stride 0: the draw reads one harmless element for every vertex.
+static bool DescribesNoData(const AmdGpu::Buffer& buffer) {
+    return BbPortFixes::VertexZero() && buffer.GetDataFmt() == AmdGpu::DataFormat::FormatInvalid;
+}
+
+vk::Format SurfaceFormat(AmdGpu::DataFormat data_format, AmdGpu::NumberFormat num_format);
+
+vk::Format VertexInputFormat(const AmdGpu::Buffer& buffer) {
+    if (!DescribesNoData(buffer)) {
+        return SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
+    }
+    switch (AmdGpu::GetNumberClass(buffer.GetNumberFmt())) {
+    case AmdGpu::NumberClass::Uint:
+        return vk::Format::eR32G32B32A32Uint;
+    case AmdGpu::NumberClass::Sint:
+        return vk::Format::eR32G32B32A32Sint;
+    default:
+        return vk::Format::eR32G32B32A32Sfloat;
+    }
+}
+
+u32 VertexInputStride(const AmdGpu::Buffer& buffer) {
+    return DescribesNoData(buffer) ? 0u : buffer.GetStride();
 }
 
 vk::Format SurfaceFormat(AmdGpu::DataFormat data_format, AmdGpu::NumberFormat num_format) {

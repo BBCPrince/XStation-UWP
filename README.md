@@ -6,17 +6,24 @@
 
 XStation provides a console dashboard, game details and settings, USB discovery, Wi-Fi transfer, and on-console import/preparation for supported PS4 game dumps supplied by the user.
 
-Version **0.1.4.86** adds built-in lighter textures for Bloodborne to reduce memory use and improve performance, a visible preparation progress screen, and log export to Xbox storage without a USB drive. Bloodborne still defaults to 30 FPS. Download the MSIX from [Releases](https://github.com/BBCPrince/XStation-UWP/releases).
+**[Download XStation 0.1.4.504 for Xbox (x64 MSIX)](https://github.com/BBCPrince/XStation-UWP/releases/download/v0.1.4.504/XStation-public_0.1.4.504_x64.msix)**
+
+**Bloodborne 1.09** starts at 30 FPS and 540p on a fresh install. Select Bloodborne in the library and use the D-pad to change settings.
+
+- **Up** opens the frame rate menu. Press **X** for Native 60 or **A** for FSR frame generation. Press **Up** again to return to 30 FPS.
+- **Down** cycles through 540p, 720p and 540p with FSR upscaling. Choose 540p to reduce memory use.
+
+The first launch after updating may take longer while shaders rebuild. The release includes optional crash reporting. Review the report on the next launch and press **A** to send or **B** to discard.
 
 [Game compatibility and FPS](docs/COMPATIBILITY.md) | [Build from source](docs/BUILD.md) | [Runtime build guide](docs/RUNTIMES.md) | [Source scope](SOURCE-SCOPE.md) | [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 ## Games and measured Xbox performance
 
-Recorded **Xbox Series X Developer Mode** results from earlier development binaries; **no full campaign or Series S result is verified**. The newly source-built binaries have passed build/package checks only. FPS varies by scene and settings.
+Recorded **Xbox Series X Developer Mode** results from the listed builds; **no full campaign or Series S result is verified**. FPS varies by scene and settings.
 
 | Game | Tested game version | Recorded FPS | Verified progress |
 | --- | --- | --- | --- |
-| Bloodborne | **1.09** | **58–60**, 540p, dynamic shadows off (no mods) | Saved character, movement/menus, Hunter's Dream |
+| Bloodborne | **1.09** | **59.45 FPS average** in a 58-second Series X test at 720p with Native 60 | Hunter's Dream and Central Yharnam tested across builds. Brief drops can occur when entering a new area. |
 | The Last of Us Remastered | **1.00** (base game) | **25–30** in recorded XStation checks; 30 cap | Menus and in-game saved checkpoints; chapter completion not established |
 | Uncharted 1: Drake's Fortune (Nathan Drake Collection) | **1.00** (base collection) | **30 capped**; **58–59 average uncapped** on early boat deck | Early jungle and boat-deck gameplay |
 | God of War (2018) | **1.35** | **16–18**, later standalone development build | Opening gameplay / axe-swing prompt; later trial not integrated into packaged engine |
@@ -25,7 +32,7 @@ Recorded **Xbox Series X Developer Mode** results from earlier development binar
 
 Use the listed game version and matching title ID from the [compatibility list](docs/COMPATIBILITY.md). Other updates or regions are unverified and may fail preparation. These are game versions, separate from XStation's own app version.
 
-**Bloodborne texture note:** Version 0.1.4.86 creates lighter textures locally from your game files on first Play, keeping the originals. Earlier FPS figures above were recorded without mods. Some later development tests used the separately installed [Potatoborne](https://www.nexusmods.com/bloodborne/mods/387) mod; it is not included. See [Bloodborne textures and mod history](docs/COMPATIBILITY.md#bloodborne-and-the-potatoborne-mod).
+**Bloodborne texture note:** Version 0.1.4.86 creates lighter textures locally from your game files on first Play, keeping the originals. The [compatibility page](docs/COMPATIBILITY.md) lists the tested builds and settings. Some later development tests used the separately installed [Potatoborne](https://www.nexusmods.com/bloodborne/mods/387) mod; it is not included. See [Bloodborne textures and mod history](docs/COMPATIBILITY.md#bloodborne-and-the-potatoborne-mod).
 
 These are scene-specific results, not whole-game FPS guarantees. TLOU's optional frame-generated output is separate from real game FPS. See the **[full compatibility list](docs/COMPATIBILITY.md)** for settings, test references, known limits and build differences.
 

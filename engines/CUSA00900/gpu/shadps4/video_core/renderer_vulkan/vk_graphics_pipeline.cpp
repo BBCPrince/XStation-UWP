@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "trace445.h"
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
 #include <utility>
 #include <boost/container/small_vector.hpp>
 
@@ -39,6 +43,21 @@ GraphicsPipeline::GraphicsPipeline(
     const vk::Device device = instance.GetDevice();
     const bool extended_dynamic = instance.IsExtendedDynamicStateSupported();
     std::ranges::copy(infos, stages.begin());
+    if(preloading && Trace445::t.busy) {
+        auto& t=Trace445::t;
+        t.log.add("graphics primitive=%u colors=%u samples=%u depth=%u fetch=%d\n",
+                   unsigned(key.prim_type),unsigned(key.num_color_attachments),unsigned(key.num_samples),
+                   unsigned(key.z_format),int(bool(fetch_shader)));
+        for(size_t i=0;i<MaxShaderStages;i++){
+            const auto h=key.stage_hashes[i];
+            const bool meta=infos[i]!=nullptr, mod=bool(modules[i]);
+            if(!h && !meta && !mod)continue;
+            const bool mismatch=bool(h)!=meta || meta!=mod;
+            if(mismatch)++t.mismatches;
+            t.log.add("selected slot=%zu expected=%016llx meta=%d module=%d origin=%s mismatch=%d\n",
+                      i,(unsigned long long)h,int(meta),int(mod),meta?t.stageOrigin[i]:"-",int(mismatch));
+        }
+    }
     BuildDescSetLayout(preloading);
     const auto debug_str = GetDebugString();
 
@@ -490,8 +509,19 @@ GraphicsPipeline::GraphicsPipeline(
         .layout = *pipeline_layout,
     };
 
+    if(preloading && Trace445::t.busy){
+        auto& t=Trace445::t;
+        t.log.add("driver_stages(bit:source_slot)=");
+        for(const auto& s:shader_stages){
+            int origin=-1;
+            for(size_t i=0;i<modules.size();++i)if(s.module==modules[i])origin=int(i);
+            t.log.add("%x:%d,",unsigned(s.stage),origin);
+        }
+        t.log.add("\ncall=vkCreateGraphicsPipelines\n");
+    }
     auto [pipeline_result, pipe] =
         device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+    if(preloading && Trace445::t.busy)Trace445::t.log.add("driverResult=%d\n",int(pipeline_result));
     for (const auto module : auxiliary_modules) device.destroyShaderModule(module);
     // bbport: a driver that cannot build one pipeline (ErrorUnknown on some AMD drivers) stopped
     // the game here; the pipeline stays empty instead and the draws that use it are skipped.
@@ -522,12 +552,12 @@ void GraphicsPipeline::GetVertexInputs(
         attributes.push_back(Attribute{
             .location = attrib.semantic,
             .binding = attrib.semantic,
-            .format = LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt()),
+            .format = LiverpoolToVK::VertexInputFormat(buffer), // ports 2026-12-08
             .offset = 0,
         });
         bindings.push_back(Binding{
             .binding = attrib.semantic,
-            .stride = buffer.GetStride(),
+            .stride = LiverpoolToVK::VertexInputStride(buffer), // ports 2026-12-08
             .inputRate = step_rate == InstanceIdType::None ? vk::VertexInputRate::eVertex
                                                            : vk::VertexInputRate::eInstance,
         });
@@ -561,6 +591,22 @@ template void GraphicsPipeline::GetVertexInputs(
 void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
     u32 binding{};
+    // Private, paired Dozen ABI. Only used on this renderer's own single-use
+    // layouts. No descriptor copies between layouts. Each binding belongs to
+    // exactly one stage; all SPIR-V aliases get the same NonWritable flag.
+    static const bool compact = [] {
+        const char* value = std::getenv("BB_COMPACT_READ_VIEWS");
+        return value && value[0] == '1';
+    }();
+    struct ReadViewLayout {
+        VkStructureType sType;
+        const void* pNext;
+        uint64_t readMask;
+        uint32_t abi;
+        uint32_t* accepted;
+    };
+    uint32_t accepted = 0;
+    ReadViewLayout view{static_cast<VkStructureType>(0x58534231), nullptr, 0, 1, &accepted};
 
     for (const auto* stage : stages) {
         if (!stage) {
@@ -568,6 +614,9 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
         }
         const auto stage_bit = LogicalStageToStageBit[u32(stage->sw_stage)];
         for (const auto& buffer : stage->buffers) {
+            if (compact && !buffer.is_written && binding < 64) {
+                view.readMask |= uint64_t{1} << binding;
+            }
             const auto sharp =
                 preloading ? AmdGpu::Buffer{}
                            : buffer.GetSharp(*stage); // See for the comment in compute PL creation
@@ -603,12 +652,27 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
                            ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
                            : vk::DescriptorSetLayoutCreateFlagBits{};
     const vk::DescriptorSetLayoutCreateInfo desc_layout_ci = {
+        .pNext = (view.readMask && !uses_push_descriptors) ? &view : nullptr,
         .flags = flags,
         .bindingCount = static_cast<u32>(bindings.size()),
         .pBindings = bindings.data(),
     };
+    if(preloading && Trace445::t.busy){
+        auto& log=Trace445::t.log;
+        log.add("set=0 push=%d readmask=%llx layout(binding/type/count/stages)=",int(uses_push_descriptors),(unsigned long long)view.readMask);
+        for(const auto& b:bindings)log.add("%u/%u/%u/%x,",b.binding,unsigned(b.descriptorType),b.descriptorCount,unsigned(b.stageFlags));
+        log.add("\ncall=vkCreateDescriptorSetLayout\n");
+    }
     auto [layout_result, layout] =
         instance.GetDevice().createDescriptorSetLayoutUnique(desc_layout_ci);
+    if(preloading && Trace445::t.busy)Trace445::t.log.add("layoutResult=%d compactAccepted=%u\n",int(layout_result),accepted);
+    if (accepted) {
+        static const bool once = [count = accepted] {
+            std::printf("Dozen: compact SRVs active (%u read-only bindings in first layout)\n", count);
+            return true;
+        }();
+        (void)once;
+    }
     ASSERT_MSG(layout_result == vk::Result::eSuccess,
                "Failed to create graphics descriptor set layout: {}", vk::to_string(layout_result));
     desc_layout = std::move(layout);

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <format>
 #include <mutex>
+#include <chrono>
 
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/texture_cache/image_info.h"
@@ -130,7 +131,13 @@ void FrameCapture::OnFlip(VAddr presented_address) {
     last_presented.store(presented_address, std::memory_order_relaxed);
     flips.fetch_add(1, std::memory_order_release);
     static const char* trigger = std::getenv("BB_CAPTURE_TRIGGER");
-    if (trigger && state.load(std::memory_order_relaxed) == Idle &&
+    // audit 2026-12-05: the trigger file is looked for at most twice a second (was every frame)
+    static auto next_capture_probe = std::chrono::steady_clock::time_point{};
+    const bool probe_now = trigger && std::chrono::steady_clock::now() >= next_capture_probe;
+    if (probe_now) {
+        next_capture_probe = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    }
+    if (probe_now && state.load(std::memory_order_relaxed) == Idle &&
         std::filesystem::exists(trigger)) {
         std::error_code ec;
         std::filesystem::remove(trigger, ec);

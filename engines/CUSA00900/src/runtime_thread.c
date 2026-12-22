@@ -1,3 +1,5 @@
+extern void xs_stream_worker(const char* name);
+extern void xs_play_role(const char*);
 /* Guest threads on host pthreads. Each guest thread owns a FreeBSD-style TCB
  * (variant II: static TLS below the TCB). The loader rewrites the eboot's
  * `mov rax, fs:[0]` into `mov rax, gs:[0]`, so GS base = guest TCB while glibc
@@ -284,9 +286,25 @@ static void *host_start(void *p) {
     GuestThread *t=p;
     attach(t);
     set_host_name(t->name);
+    xs_stream_worker(t->name);
+    xs_play_role(t->name);
     if (!exit_setjmp(t)) t->result=t->entry(t->argument);
     runtime_thread_keys_cleanup();
-    pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
+    unsigned char *port_tls=NULL;
+    pthread_mutex_lock(&lock); t->finished=1; ++exited;
+    { /* ports 2026-12-08 (thread_handles, visy 0.8.1): the thread is over, its TLS block goes back; the record stays */
+        extern int bb_port_fix_on(unsigned bit);
+        if (!t->host_owned && bb_port_fix_on(8u)) { port_tls=t->tls_block; t->tls_block=NULL; t->tcb=NULL; }
+    }
+    pthread_mutex_unlock(&lock);
+    if (port_tls) {
+#ifdef _WIN32
+        TlsSetValue(tls_slot,NULL);
+        _aligned_free(port_tls);
+#else
+        free(port_tls);
+#endif
+    }
     return t->result;
 }
 static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,void *argument,const char *name) {
@@ -457,4 +475,3 @@ void runtime_thread_report(void) {
     printf("Runtime: guest threads created=%zu, exited=%zu, joined=%zu\n",created,exited,joined_count);
     pthread_mutex_unlock(&lock);
 }
-

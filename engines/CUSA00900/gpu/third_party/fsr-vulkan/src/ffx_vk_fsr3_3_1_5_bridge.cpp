@@ -16,6 +16,7 @@
 #include "ffx_interface.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -50,12 +51,16 @@ struct BridgeResource {
 
 struct BridgeConstantBuffer {
     VkBuffer buffer = VK_NULL_HANDLE;
+    void* mapped = nullptr; /* audit item 20: kept mapped for reuse */
+    VkDeviceSize capacity = 0u;
+    bool coherent = true;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize size = 0u;
     uint64_t frameId = 0u;
 };
 
 struct BridgeDescriptorSet {
+    const void* pipelineKey = nullptr; /* audit item 20 */
     FfxVkFsr3_3_1_5DescriptorSet descriptorSet{};
     uint64_t frameId = 0u;
 };
@@ -69,6 +74,10 @@ struct FfxVkFsr3_3_1_5Bridge {
     std::mutex mutex;
     std::vector<std::unique_ptr<BridgeResource>> resources;
     std::vector<std::unique_ptr<BridgeConstantBuffer>> constantBuffers;
+    /* audit item 20: retired ones, reused instead of a new heap / pool per upload and dispatch */
+    std::vector<std::unique_ptr<BridgeConstantBuffer>> freeConstantBuffers;
+    std::vector<std::unique_ptr<BridgeDescriptorSet>> freeDescriptorSets;
+    uint64_t bbReused[2] = {0u, 0u}, bbMade[2] = {0u, 0u}, bbRetires = 0u;
     /* Retain descriptors and staged constants until the embedding application
      * proves the command buffer complete.  The next public lifecycle layer
      * will recycle these against a caller fence; retaining is deliberately
@@ -253,6 +262,165 @@ static void destroy_descriptor_set(BridgeDescriptorSet* descriptorSet)
     if (descriptorSet)
         ffxVkFsr3_3_1_5DestroyDescriptorSet(&descriptorSet->descriptorSet);
 }
+
+/* audit item 20: from ffx_vk_fsr3_3_1_5_descriptor.c */
+static int bb_find_resource(const FfxVkFsr3_3_1_5DescriptorResource* resources,
+                         uint32_t resourceCount, const char* name)
+{
+    int result = -1;
+    for (uint32_t index = 0; index < resourceCount; ++index) {
+        if (resources[index].name && strcmp(resources[index].name, name) == 0) {
+            if (result >= 0)
+                return -2;
+            result = (int)index;
+        }
+    }
+    return result;
+}
+
+static FfxVkPortableResult bb_reuse_descriptor_set(
+    const FfxVkFsr3_3_1_5Pipeline* pipeline,
+    const FfxVkFsr3_3_1_5DescriptorResource* resources,
+    uint32_t resourceCount,
+    FfxVkFsr3_3_1_5DescriptorSet* outDescriptorSet)
+{
+    VkDescriptorPoolSize poolSizes[5] = {};
+    VkDescriptorImageInfo imageInfos[FFX_VK_FSR3_3_1_5_MAX_PIPELINE_BINDINGS] = {};
+    VkDescriptorBufferInfo bufferInfos[FFX_VK_FSR3_3_1_5_MAX_PIPELINE_BINDINGS] = {};
+    VkWriteDescriptorSet writes[FFX_VK_FSR3_3_1_5_MAX_PIPELINE_BINDINGS] = {};
+    VkDescriptorPoolCreateInfo poolInfo = {};
+    VkDescriptorSetAllocateInfo setInfo = {};
+    uint8_t consumed[FFX_VK_FSR3_3_1_5_MAX_PIPELINE_BINDINGS] = {};
+    uint32_t poolCounts[5] = {};
+    uint32_t writeCount = 0;
+    uint32_t poolCount = 0;
+
+    if (!pipeline || !resources || !outDescriptorSet)
+        return FFX_VK_PORTABLE_ERROR_INVALID_POINTER;
+    if (pipeline->device == VK_NULL_HANDLE || pipeline->descriptorSetLayout == VK_NULL_HANDLE ||
+        pipeline->bindingCount == 0u || pipeline->bindingCount > FFX_VK_FSR3_3_1_5_MAX_PIPELINE_BINDINGS ||
+        resourceCount > FFX_VK_FSR3_3_1_5_MAX_PIPELINE_BINDINGS)
+        return FFX_VK_PORTABLE_ERROR_INVALID_ARGUMENT;
+    const VkDescriptorPool reusePool = outDescriptorSet->descriptorPool; /* audit item 20 */
+    if (reusePool == VK_NULL_HANDLE || outDescriptorSet->device != pipeline->device)
+        return FFX_VK_PORTABLE_ERROR_INVALID_ARGUMENT;
+
+    for (uint32_t index = 0; index < pipeline->bindingCount; ++index) {
+        const FfxVkFsr3_3_1_5DescriptorBinding* binding = &pipeline->bindings[index];
+        const int resourceIndex = binding->descriptorClass == FFX_VK_FSR3_3_1_5_DESCRIPTOR_SAMPLER ?
+            -1 : bb_find_resource(resources, resourceCount, binding->name);
+        if (binding->descriptorClass != FFX_VK_FSR3_3_1_5_DESCRIPTOR_SAMPLER && resourceIndex < 0)
+            return FFX_VK_PORTABLE_ERROR_INVALID_ARGUMENT;
+        if (resourceIndex >= 0)
+            consumed[resourceIndex] = 1u;
+
+        switch (binding->descriptorClass) {
+        case FFX_VK_FSR3_3_1_5_DESCRIPTOR_SRV:
+            if (resources[resourceIndex].imageView == VK_NULL_HANDLE ||
+                resources[resourceIndex].imageLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+                return FFX_VK_PORTABLE_ERROR_INVALID_ARGUMENT;
+            ++poolCounts[0];
+            writes[writeCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[writeCount].dstBinding = binding->binding;
+            writes[writeCount].descriptorCount = 1u;
+            writes[writeCount].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            imageInfos[writeCount].imageView = resources[resourceIndex].imageView;
+            imageInfos[writeCount].imageLayout = resources[resourceIndex].imageLayout;
+            writes[writeCount].pImageInfo = &imageInfos[writeCount];
+            ++writeCount;
+            break;
+        case FFX_VK_FSR3_3_1_5_DESCRIPTOR_UAV:
+            if (resources[resourceIndex].imageView == VK_NULL_HANDLE ||
+                resources[resourceIndex].imageLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+                return FFX_VK_PORTABLE_ERROR_INVALID_ARGUMENT;
+            ++poolCounts[1];
+            writes[writeCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[writeCount].dstBinding = binding->binding;
+            writes[writeCount].descriptorCount = 1u;
+            writes[writeCount].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            imageInfos[writeCount].imageView = resources[resourceIndex].imageView;
+            imageInfos[writeCount].imageLayout = resources[resourceIndex].imageLayout;
+            writes[writeCount].pImageInfo = &imageInfos[writeCount];
+            ++writeCount;
+            break;
+        case FFX_VK_FSR3_3_1_5_DESCRIPTOR_BUFFER_SRV:
+        case FFX_VK_FSR3_3_1_5_DESCRIPTOR_BUFFER_UAV:
+            if (resources[resourceIndex].buffer == VK_NULL_HANDLE ||
+                resources[resourceIndex].bufferRange == 0u)
+                return FFX_VK_PORTABLE_ERROR_INVALID_ARGUMENT;
+            ++poolCounts[2];
+            writes[writeCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[writeCount].dstBinding = binding->binding;
+            writes[writeCount].descriptorCount = 1u;
+            writes[writeCount].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bufferInfos[writeCount].buffer = resources[resourceIndex].buffer;
+            bufferInfos[writeCount].offset = resources[resourceIndex].bufferOffset;
+            bufferInfos[writeCount].range = resources[resourceIndex].bufferRange;
+            writes[writeCount].pBufferInfo = &bufferInfos[writeCount];
+            ++writeCount;
+            break;
+        case FFX_VK_FSR3_3_1_5_DESCRIPTOR_CONSTANT_BUFFER:
+            if (resources[resourceIndex].buffer == VK_NULL_HANDLE || resources[resourceIndex].bufferRange == 0u)
+                return FFX_VK_PORTABLE_ERROR_INVALID_ARGUMENT;
+            ++poolCounts[3];
+            writes[writeCount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[writeCount].dstBinding = binding->binding;
+            writes[writeCount].descriptorCount = 1u;
+            writes[writeCount].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            bufferInfos[writeCount].buffer = resources[resourceIndex].buffer;
+            bufferInfos[writeCount].offset = resources[resourceIndex].bufferOffset;
+            bufferInfos[writeCount].range = resources[resourceIndex].bufferRange;
+            writes[writeCount].pBufferInfo = &bufferInfos[writeCount];
+            ++writeCount;
+            break;
+        case FFX_VK_FSR3_3_1_5_DESCRIPTOR_SAMPLER:
+            ++poolCounts[4];
+            break;
+        default:
+            return FFX_VK_PORTABLE_ERROR_UNSUPPORTED;
+        }
+    }
+    for (uint32_t index = 0; index < resourceCount; ++index) {
+        if (!consumed[index])
+            return FFX_VK_PORTABLE_ERROR_INVALID_ARGUMENT;
+    }
+    for (uint32_t index = 0; index < 5u; ++index) {
+        static const VkDescriptorType types[] = {
+            VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            VK_DESCRIPTOR_TYPE_SAMPLER};
+        if (poolCounts[index]) {
+            poolSizes[poolCount].type = types[index];
+            poolSizes[poolCount].descriptorCount = poolCounts[index];
+            ++poolCount;
+        }
+    }
+
+    outDescriptorSet->device = pipeline->device;
+    outDescriptorSet->allocationCallbacks = pipeline->allocationCallbacks;
+    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolInfo.maxSets = 1u;
+    poolInfo.poolSizeCount = poolCount;
+    poolInfo.pPoolSizes = poolSizes;
+    (void)poolInfo; /* audit item 20: the pool of this pipeline's earlier set, reset */
+    if (vkResetDescriptorPool(pipeline->device, reusePool, 0) != VK_SUCCESS)
+        goto fail;
+    setInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    setInfo.descriptorPool = outDescriptorSet->descriptorPool;
+    setInfo.descriptorSetCount = 1u;
+    setInfo.pSetLayouts = &pipeline->descriptorSetLayout;
+    if (vkAllocateDescriptorSets(pipeline->device, &setInfo, &outDescriptorSet->descriptorSet) != VK_SUCCESS)
+        goto fail;
+    for (uint32_t index = 0; index < writeCount; ++index)
+        writes[index].dstSet = outDescriptorSet->descriptorSet;
+    vkUpdateDescriptorSets(pipeline->device, writeCount, writes, 0u, NULL);
+    return FFX_VK_PORTABLE_OK;
+
+fail:
+    ffxVkFsr3_3_1_5DestroyDescriptorSet(outDescriptorSet);
+    return FFX_VK_PORTABLE_ERROR_VULKAN;
+}
+
 
 static int32_t allocate_resource_slot(FfxVkFsr3_3_1_5Bridge* bridge,
                                       std::unique_ptr<BridgeResource> resource)
@@ -483,11 +651,29 @@ static bool record_compute_job(FfxVkFsr3_3_1_5Bridge* bridge,
         cbIndex != job.pipeline->constCount)
         return false;
 
-    std::unique_ptr<BridgeDescriptorSet> descriptorSet(new (std::nothrow) BridgeDescriptorSet);
-    if (!descriptorSet || ffxVkFsr3_3_1_5CreateDescriptorSet(
-            &pipeline->pipeline, descriptorResources, descriptorCount,
-            &descriptorSet->descriptorSet) != FFX_VK_PORTABLE_OK)
-        return false;
+    std::unique_ptr<BridgeDescriptorSet> descriptorSet; /* audit item 20: a retired set of this pipeline first */
+    {
+        std::lock_guard<std::mutex> lock(bridge->mutex);
+        for (auto it = bridge->freeDescriptorSets.rbegin(); it != bridge->freeDescriptorSets.rend(); ++it) {
+            if ((*it)->pipelineKey == &pipeline->pipeline) {
+                descriptorSet = std::move(*it);
+                bridge->freeDescriptorSets.erase(std::next(it).base());
+                break;
+            }
+        }
+    }
+    if (descriptorSet && bb_reuse_descriptor_set(&pipeline->pipeline, descriptorResources, descriptorCount,
+                                                 &descriptorSet->descriptorSet) == FFX_VK_PORTABLE_OK) {
+        ++bridge->bbReused[1];
+    } else { /* none, or the reuse failed (its pool is destroyed): a new one as before */
+        descriptorSet.reset(new (std::nothrow) BridgeDescriptorSet);
+        if (!descriptorSet || ffxVkFsr3_3_1_5CreateDescriptorSet(
+                &pipeline->pipeline, descriptorResources, descriptorCount,
+                &descriptorSet->descriptorSet) != FFX_VK_PORTABLE_OK)
+            return false;
+        ++bridge->bbMade[1];
+    }
+    descriptorSet->pipelineKey = &pipeline->pipeline;
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->pipeline.pipeline);
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                             pipeline->pipeline.pipelineLayout, 0u, 1u,
@@ -611,6 +797,10 @@ extern "C" void ffxVkFsr3_3_1_5DestroyBridge(FfxVkFsr3_3_1_5Bridge* bridge)
     for (const std::unique_ptr<BridgeConstantBuffer>& constantBuffer : bridge->constantBuffers)
         destroy_constant_buffer(bridge, constantBuffer.get());
     for (const std::unique_ptr<BridgeDescriptorSet>& descriptorSet : bridge->descriptorSets)
+        destroy_descriptor_set(descriptorSet.get());
+    for (const std::unique_ptr<BridgeConstantBuffer>& constantBuffer : bridge->freeConstantBuffers) /* audit item 20 */
+        destroy_constant_buffer(bridge, constantBuffer.get());
+    for (const std::unique_ptr<BridgeDescriptorSet>& descriptorSet : bridge->freeDescriptorSets)
         destroy_descriptor_set(descriptorSet.get());
     delete bridge;
 }
@@ -825,6 +1015,37 @@ extern "C" FfxErrorCode ffxVkFsr3_3_1_5BridgeStageConstantBufferData(
         return static_cast<FfxErrorCode>(FFX_ERROR_INVALID_ARGUMENT);
     if (!constantBuffer)
         return static_cast<FfxErrorCode>(FFX_ERROR_OUT_OF_MEMORY);
+    { /* audit item 20: a retired buffer that is big enough, still mapped */
+        std::unique_ptr<BridgeConstantBuffer> reused;
+        {
+            std::lock_guard<std::mutex> lock(bridge->mutex);
+            for (auto it = bridge->freeConstantBuffers.rbegin(); it != bridge->freeConstantBuffers.rend(); ++it) {
+                if ((*it)->mapped && (*it)->capacity >= size) {
+                    reused = std::move(*it);
+                    bridge->freeConstantBuffers.erase(std::next(it).base());
+                    break;
+                }
+            }
+        }
+        if (reused) {
+            std::memcpy(reused->mapped, data, size);
+            if (!reused->coherent) {
+                VkMappedMemoryRange range{};
+                range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+                range.memory = reused->memory;
+                range.size = VK_WHOLE_SIZE;
+                vkFlushMappedMemoryRanges(bridge->device, 1u, &range);
+            }
+            reused->size = size;
+            reused->frameId = bridge->activeFrameId;
+            outConstantBuffer->num32BitEntries = size / sizeof(uint32_t);
+            outConstantBuffer->data = reinterpret_cast<uint32_t*>(reused.get());
+            std::lock_guard<std::mutex> lock(bridge->mutex);
+            ++bridge->bbReused[0];
+            bridge->constantBuffers.emplace_back(std::move(reused));
+            return FFX_OK;
+        }
+    }
     bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bufferInfo.size = size;
     bufferInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
@@ -853,6 +1074,8 @@ extern "C" FfxErrorCode ffxVkFsr3_3_1_5BridgeStageConstantBufferData(
     {
         VkPhysicalDeviceMemoryProperties memoryProperties{};
         vkGetPhysicalDeviceMemoryProperties(bridge->physicalDevice, &memoryProperties);
+        constantBuffer->coherent = (memoryProperties.memoryTypes[allocationInfo.memoryTypeIndex].propertyFlags &
+                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u; /* audit item 20 */
         if ((memoryProperties.memoryTypes[allocationInfo.memoryTypeIndex].propertyFlags &
              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0u) {
             VkMappedMemoryRange range{};
@@ -866,13 +1089,15 @@ extern "C" FfxErrorCode ffxVkFsr3_3_1_5BridgeStageConstantBufferData(
             }
         }
     }
-    vkUnmapMemory(bridge->device, constantBuffer->memory);
+    constantBuffer->mapped = mapped; /* audit item 20: stays mapped (freeing the memory unmaps it) */
+    constantBuffer->capacity = size;
     constantBuffer->size = size;
     constantBuffer->frameId = bridge->activeFrameId;
     outConstantBuffer->num32BitEntries = size / sizeof(uint32_t);
     outConstantBuffer->data = reinterpret_cast<uint32_t*>(constantBuffer.get());
     {
         std::lock_guard<std::mutex> lock(bridge->mutex);
+        ++bridge->bbMade[0];
         bridge->constantBuffers.emplace_back(std::move(constantBuffer));
     }
     return FFX_OK;
@@ -911,10 +1136,26 @@ extern "C" void ffxVkFsr3_3_1_5BridgeRetireFrame(FfxVkFsr3_3_1_5Bridge* bridge,
                                std::make_move_iterator(bridge->constantBuffers.end()));
         bridge->constantBuffers.erase(constantEnd, bridge->constantBuffers.end());
     }
+    { /* audit item 20: keep them for reuse (up to 1024 each); only the rest is destroyed */
+        std::lock_guard<std::mutex> lock(bridge->mutex);
+        for (std::unique_ptr<BridgeDescriptorSet>& item : descriptorSets)
+            if (item && item->descriptorSet.descriptorPool != VK_NULL_HANDLE && bridge->freeDescriptorSets.size() < 1024u)
+                bridge->freeDescriptorSets.emplace_back(std::move(item));
+        for (std::unique_ptr<BridgeConstantBuffer>& item : constantBuffers)
+            if (item && item->mapped && bridge->freeConstantBuffers.size() < 1024u)
+                bridge->freeConstantBuffers.emplace_back(std::move(item));
+        if (++bridge->bbRetires % 9000u == 0u)
+            std::printf("Frame generation bridge: reused %llu constant buffers and %llu descriptor sets; made %llu and %llu; "
+                        "free %zu and %zu\n", (unsigned long long)bridge->bbReused[0], (unsigned long long)bridge->bbReused[1],
+                        (unsigned long long)bridge->bbMade[0], (unsigned long long)bridge->bbMade[1],
+                        bridge->freeConstantBuffers.size(), bridge->freeDescriptorSets.size());
+    }
     for (const std::unique_ptr<BridgeDescriptorSet>& item : descriptorSets)
-        destroy_descriptor_set(item.get());
+        if (item)
+            destroy_descriptor_set(item.get());
     for (const std::unique_ptr<BridgeConstantBuffer>& item : constantBuffers)
-        destroy_constant_buffer(bridge, item.get());
+        if (item)
+            destroy_constant_buffer(bridge, item.get());
 }
 
 extern "C" FfxErrorCode ffxVkFsr3_3_1_5BridgeCreateResource(

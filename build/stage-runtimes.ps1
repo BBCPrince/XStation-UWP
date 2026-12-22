@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$MsysRoot,
     [string[]]$Titles = @('CUSA00552','CUSA00900','CUSA02343','CUSA07408','CUSA08344'),
-    [string]$BloodbornePatchFile
+    [string]$BloodbornePatchFile,
+    [string]$Bloodborne720pPatchFile
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -47,6 +48,11 @@ foreach ($title in $Titles) {
     if ($title -eq 'CUSA00900' -and $BloodbornePatchFile) {
         if ((Get-FileHash -LiteralPath $BloodbornePatchFile -Algorithm SHA256).Hash -ne '3BCDE5D4485BA7B129550243740D3C377572669C6C7E8A6AA9D7D9CA2DB7CD6F') { throw 'Bloodborne patch input does not match the supported profile.' }
         Copy-Item -LiteralPath $BloodbornePatchFile -Destination (Join-Path $destination 'patches.bin')
+        Copy-Item -LiteralPath $BloodbornePatchFile -Destination (Join-Path $destination 'patches-540p.bin')
+    }
+    if ($title -eq 'CUSA00900' -and $Bloodborne720pPatchFile) {
+        if ((Get-FileHash -LiteralPath $Bloodborne720pPatchFile -Algorithm SHA256).Hash -ne '75F56DFBD4DAA1BA4AD7D8066279ED905990FECBBBDFBB0F16D738CB235E1467') { throw 'Bloodborne 720p patch input does not match the supported profile.' }
+        Copy-Item -LiteralPath $Bloodborne720pPatchFile -Destination (Join-Path $destination 'patches-720p.bin')
         Copy-Item -LiteralPath $BloodbornePatchFile -Destination (Join-Path $destination 'patches-540p.bin')
     }
 }

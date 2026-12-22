@@ -1,6 +1,12 @@
+#include "trace478.h"
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <span>
+#include "bb_port_fixes.h" // ports 2026-12-08
 #include <chrono>
 #include <pthread.h>
 #ifndef _WIN32
@@ -24,6 +30,9 @@
 #include "core/platform.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "bbport_write_log.h"
+#include "history378.h"
+#include <mutex>
+#include "activity.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -39,6 +48,14 @@ void BbPm4Garbage(const char* where, u32 raw, u32 type, u32 opcode, size_t remai
         LOG_WARNING(Render, "PM4 garbage in {}: header {:#010x} type {} opcode {:#x}, {} words "
                             "dropped (drop #{})", where, raw, type, opcode, remaining, n);
     }
+}
+// audit 2026-12-05: a register packet that would write outside the register array is dropped.
+bool BbRegsFit(u32 word, u32 count) {
+    if (count != 0 && u64(word) + count <= AmdGpu::Regs::NumRegs) {
+        return true;
+    }
+    BbPm4Garbage("register write", word, 3, 0, count);
+    return false;
 }
 } // namespace
 
@@ -89,12 +106,34 @@ static std::span<const u32> NextPacket(std::span<const u32> span, size_t offset)
     return span.subspan(offset);
 }
 
+// Keep the pointer and its retirement under a single lock. SubmitGfx copies
+// both spans in this profile, and the regular decoder retires the copy.
+namespace {
+std::mutex history_mutex;
+Liverpool* history_device=nullptr;
+}
+extern "C" bool xs_history_clear(std::uint64_t target) {
+    static_assert(static_cast<u32>(PM4ItOpcode::WriteData)==0x37);
+    std::lock_guard lock(history_mutex);
+    if (!history_device || !EmulatorSettings.IsCopyGpuBuffers())return false;
+    std::vector<u32> cmd(XsHistory::packet);
+    if (!XsHistory::Make(target,cmd))return false;
+    history_device->SubmitGfx(cmd,{});
+    return true;
+}
+
 Liverpool::Liverpool() : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
     num_counter_pairs = Libraries::Kernel::sceKernelIsNeoMode() ? 16 : 8;
     process_thread = std::jthread{std::bind_front(&Liverpool::Process, this)};
+    std::lock_guard lock(history_mutex);
+    history_device=this;
 }
 
 Liverpool::~Liverpool() {
+    {
+        std::lock_guard lock(history_mutex);
+        if (history_device==this)history_device=nullptr;
+    }
     process_thread.request_stop();
     process_thread.join();
 }
@@ -118,6 +157,7 @@ void Liverpool::ProcessCommands() {
             command_queue.pop();
             --num_commands;
         }
+        Route478::Scope event478(Route478::Commands,0,100);
         callback();
     }
 }
@@ -137,9 +177,14 @@ void Liverpool::Process(std::stop_token stoken) {
     while (!stoken.stop_requested()) {
         {
             const auto idle_start = std::chrono::steady_clock::now();
+            const auto request478=Route478::us();
             std::unique_lock lk{submit_mutex};
+            const auto locked478=Route478::us();
+            Route478::log(Route478::WaitLock,request478,locked478,0,50);
             Common::CondvarWait(submit_cv, lk, stoken,
                                 [this] { return num_commands || num_submits || submit_done; });
+            Route478::elapsed(Route478::Idle,locked478,
+                (num_commands?1u:0u)|(num_submits?2u:0u)|(submit_done?4u:0u),50);
             BbStats::gpu_idle_ns.fetch_add(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - idle_start).count(),
@@ -168,7 +213,10 @@ void Liverpool::Process(std::stop_token stoken) {
                 }
                 task = queue.submits.front();
             }
-            task.resume();
+            {
+                Route478::Scope action478(Route478::Task,unsigned(curr_qid),200);
+                task.resume();
+            }
 
             if (task.done()) {
                 task.destroy();
@@ -186,8 +234,8 @@ void Liverpool::Process(std::stop_token stoken) {
         if (submit_done) {
             VideoCore::EndCapture();
             if (rasterizer) {
-                rasterizer->OnSubmit();
-                rasterizer->Flush();
+                {Route478::Scope end478(Route478::EndFrame); rasterizer->OnSubmit();}
+                {Route478::Scope flush478(Route478::Flush); rasterizer->Flush();}
             }
             submit_done = false;
         }
@@ -200,14 +248,16 @@ void Liverpool::Process(std::stop_token stoken) {
         // The same holds when sceGnmSubmitDone finds the GPU idle and does not block at all:
         // decoded (num_submits 0) is not done until then (work_retired).
         if (rasterizer) {
-            rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonSubmissionEnd);
-            rasterizer->WaitDeferredSignals();
+            {Route478::Scope drain478(Route478::Drain,0,100);
+             rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonSubmissionEnd);}
+            {Route478::Scope signals478(Route478::Signals,0,100); rasterizer->WaitDeferredSignals();}
         }
         {
             std::scoped_lock lk{submit_mutex};
             if (num_submits == 0 && num_commands == 0) {
                 work_retired = true;
                 // Keep publication excluded until the idle callback has run.
+                Route478::Scope retire478(Route478::Retire,0,50);
                 Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
             }
         }
@@ -276,6 +326,7 @@ void SignalEop(const PM4CmdEventWriteEop& eop) {
 // bbport: end-of-pipe/-shader events run in order with the draws (Rasterizer::RunInOrder: on
 // the draw recording thread when the draw pipeline is in use).
 void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
+    Crowd::Activity::Scope task_ticks(Crowd::Activity::Eop);
     const auto eop = *reinterpret_cast<const PM4CmdEventWriteEop*>(data);
     rasterizer.ProcessDownloadImages();
     // Guest memory copies on the copy threads precede the fence the guest sees.
@@ -301,6 +352,7 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
 }
 
 void RunDmaData(Vulkan::Rasterizer& rasterizer, const u8* data) {
+    Crowd::Activity::Scope task_ticks(Crowd::Activity::Dma);
     const auto* dma_data = reinterpret_cast<const PM4DmaData*>(data);
     ASSERT(dma_data->command.das == 0);
     if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
@@ -335,11 +387,13 @@ void RunDmaData(Vulkan::Rasterizer& rasterizer, const u8* data) {
 }
 
 void SignalFlip(Vulkan::Rasterizer& rasterizer, const u8*) {
+    Crowd::Activity::Scope task_ticks(Crowd::Activity::Signal);
     rasterizer.WaitDeferredSignals();
     Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
 }
 
 void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
+    Crowd::Activity::Scope task_ticks(Crowd::Activity::Write);
     const auto* header = reinterpret_cast<const PM4Header*>(data);
     const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(data);
     // Copies deferred to the recording thread, and fences deferred to it (RecorderFences),
@@ -352,7 +406,95 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
                 (header->type3.count.Value() - 2) * sizeof(u32));
 }
 
+#ifdef _WIN32
+extern "C" int runtime_host_poll_address(uintptr_t address);
+#endif
+// A torn WAIT_REG_MEM can contain the next packet instead of an address.
+// Reject malformed packets before interpreting their payload. An invalid
+// wait must not authorize subsequent work in the same command buffer.
+static bool InvalidGraphicsWait(const PM4CmdWaitRegMem* wait, size_t words,
+                                size_t remaining, size_t register_count) {
+    if (words > remaining || words < sizeof(PM4CmdWaitRegMem) / sizeof(u32)) return true;
+    if (wait->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Register)
+        return wait->Reg() >= register_count;
+    const uintptr_t address = wait->Address<uintptr_t>();
+    if (address < 0x10000) return true;
+#ifdef _WIN32
+    if ((address >> 40) != 0 && !runtime_host_poll_address(address)) return true;
+#endif
+    return false;
+}
+
+// ports 2026-12-08 (gpu_wait, visy 0.8.1): whether a WAIT_REG_MEM can ever pass ((v & mask) <function> ref).
+static bool PortWaitRegMemCanPass(u32 function, u32 ref, u32 mask) {
+    switch (function) {
+    case 0: return true;
+    case 1: return ref > 0;
+    case 2: return true;
+    case 3: return (ref & ~mask) == 0;
+    case 4: return mask != 0 || ref != 0;
+    case 5: return mask >= ref;
+    case 6: return mask > ref;
+    default: return false;
+    }
+}
+static bool PortWaitNeverPasses(const PM4CmdWaitRegMem* wait) {
+    if (!BbPortFixes::On(BbPortFixes::GpuWaitBit) ||
+        PortWaitRegMemCanPass(static_cast<u32>(wait->function.Value()), wait->ref, wait->mask)) {
+        return false;
+    }
+    static std::atomic<u32> skipped{0};
+    const u32 n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4 || (n & (n - 1)) == 0) {
+        std::fprintf(stderr, "Port fix gpu_wait: WAIT_REG_MEM no value can pass skipped (function %u, ref %#x, mask %#x; %u so far)\n",
+                     static_cast<u32>(wait->function.Value()), wait->ref, wait->mask, n);
+    }
+    return true;
+}
+// ports 2026-12-08 diagnostic: a WAIT_REG_MEM still unmet after 5, 10, 20 s says what it waits on (Hunter's Mark
+// hang on 0.1.4.127: the GPU command thread spun for minutes on the loading screen).
+static std::atomic<u64> g_port_last_zpass{0};
+struct PortWaitWatch {
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    u32 logged = 0;
+    void Check(const PM4CmdWaitRegMem* w, std::span<const u32> regs, const char* queue) {
+        if (logged >= 3) {
+            return;
+        }
+        const long long s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
+        if (s < (5LL << logged)) {
+            return;
+        }
+        ++logged;
+        const bool mem = w->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory;
+        const u32 value = mem ? *w->Address<u32*>() : regs[w->Reg()];
+        std::fprintf(stderr, "Port diag: %s WAIT_REG_MEM unmet for %lld s: %s %#llx function %u ref %#x mask %#x value %#x "
+                     "(last occlusion dump %#llx)\n", queue, s, mem ? "memory" : "register",
+                     static_cast<unsigned long long>(mem ? w->Address<u64>() : u64(w->Reg())),
+                     static_cast<u32>(w->function.Value()), w->ref, w->mask, value,
+                     static_cast<unsigned long long>(g_port_last_zpass.load(std::memory_order_relaxed)));
+        std::fflush(stderr);
+    }
+};
+// ports 2026-12-08 (gpu_wait, visy 0.8.1 / Nightwatch 12de90e): the stand-in occlusion counts in command order.
+struct PortZpassDump {
+    u64 address;
+    u64 value;
+    u32 pairs;
+};
+void RunPortZpassDump(Vulkan::Rasterizer& rasterizer, const u8* data) {
+    Crowd::Activity::Scope task_ticks(Crowd::Activity::Depth);
+    const auto& dump = *reinterpret_cast<const PortZpassDump*>(data);
+    rasterizer.WaitHostCopies();
+    rasterizer.WaitDeferredSignals();
+    u64* results = reinterpret_cast<u64*>(dump.address);
+    for (u32 i = 0; i < dump.pairs; ++i, results += 2) {
+        *results = dump.value;
+    }
+}
+
 void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
+    Crowd::Activity::Scope task_ticks(Crowd::Activity::Eos);
     const auto& event_eos = *reinterpret_cast<const PM4CmdEventWriteEos*>(data);
     // Copies deferred to the recording thread precede writes the guest sees.
     rasterizer.WaitHostCopies();
@@ -452,13 +594,19 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb,
             break;
         }
         case PM4ItOpcode::DumpConstRam: {
+            const bool sample=Crowd::Measuring();
+            const auto before=sample?__rdtsc():0;
             // bbport: earlier draws on the recording thread may still read constants here.
             if (rasterizer) {
                 rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonConstRam);
             }
             const auto* dump_const = reinterpret_cast<const PM4DumpConstRam*>(header);
+            const auto after=sample?__rdtsc():0;
             memcpy(dump_const->Address<void*>(),
                    cblock.constants_heap.data() + dump_const->Offset(), dump_const->Size());
+            if(sample)Crowd::Activity::ce.Check(reinterpret_cast<uintptr_t>(dump_const->Address<void*>()),
+                dump_const->Size(),dump_const->Offset(),cblock.constants_heap.data()+dump_const->Offset(),
+                after-before,__rdtsc()-after);
             break;
         }
         case PM4ItOpcode::IncrementCeCounter: {
@@ -530,6 +678,7 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
         break;
     case PM4ItOpcode::SetConfigReg: {
         const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
+        if (!BbRegsFit(Regs::ConfigRegWordOffset + set_data->reg_offset, count - 1)) break; // audit 2026-12-05
         std::memcpy(&regs.reg_array[Regs::ConfigRegWordOffset + set_data->reg_offset], payload,
                     (count - 1) * sizeof(u32));
         mark(Regs::ConfigRegWordOffset + set_data->reg_offset, count - 1);
@@ -537,6 +686,7 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
     }
     case PM4ItOpcode::SetContextReg: {
         const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
+        if (!BbRegsFit(Regs::ContextRegWordOffset + set_data->reg_offset, count - 1)) break; // audit 2026-12-05
         std::memcpy(&regs.reg_array[Regs::ContextRegWordOffset + set_data->reg_offset], payload,
                     (count - 1) * sizeof(u32));
         mark(Regs::ContextRegWordOffset + set_data->reg_offset, count - 1);
@@ -547,6 +697,7 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
         // The compute program range goes to the queue's cs_state, not to regs.
         if (!(set_data->reg_offset >= 0x200 &&
               set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4))) {
+            if (!BbRegsFit(Regs::ShRegWordOffset + set_data->reg_offset, count - 1)) break; // audit 2026-12-05
             std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset], payload,
                         (count - 1) * sizeof(u32));
             mark(Regs::ShRegWordOffset + set_data->reg_offset, count - 1);
@@ -555,6 +706,7 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
     }
     case PM4ItOpcode::SetUconfigReg: {
         const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
+        if (!BbRegsFit(Regs::UconfigRegWordOffset + set_data->reg_offset, count - 1)) break; // audit 2026-12-05
         std::memcpy(&regs.reg_array[Regs::UconfigRegWordOffset + set_data->reg_offset], payload,
                     (count - 1) * sizeof(u32));
         mark(Regs::UconfigRegWordOffset + set_data->reg_offset, count - 1);
@@ -627,7 +779,7 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
     checksum = HashRegisterPacket(checksum, reinterpret_cast<const u32*>(header), count + 1);
 }
 
-// bbport: BB_DCB_STATS=1 — structure of graphics command buffers (read-only scan, printed every
+// bbport: BB_DCB_STATS=1 â€” structure of graphics command buffers (read-only scan, printed every
 // 5 s): how many buffers, draws per buffer, state set before the first draw. Input for
 // processing command buffers on several threads.
 namespace {
@@ -939,7 +1091,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 
                 if (set_data->reg_offset >= 0x200 &&
                     set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4)) {
-                    ASSERT(set_size <= sizeof(ComputeProgram));
+                    if ((set_data->reg_offset - 0x200) * sizeof(u32) + set_size > sizeof(ComputeProgram)) { // audit 2026-12-05
+                    BbPm4Garbage("compute program write", set_data->reg_offset, 3, 0, set_size / 4);
+                    break;
+                }
                     auto* addr = reinterpret_cast<u32*>(&mapped_queues[GfxQueueId].cs_state) +
                                  (set_data->reg_offset - 0x200);
                     std::memcpy(addr, header + 2, set_size);
@@ -1162,8 +1317,20 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         static constexpr u64 OcclusionCounterValidMask = 0x8000000000000000ULL;
                         static constexpr u64 OcclusionCounterStep = 0x2FFFFFFULL;
                         u64* results = event->Address<u64*>();
-                        for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
-                            *results = pixel_counter | OcclusionCounterValidMask;
+                        g_port_last_zpass.store(reinterpret_cast<u64>(results), std::memory_order_relaxed);
+                        if (rasterizer && BbPortFixes::On(BbPortFixes::ZpassOrderBit)) {
+                            // ports 2026-12-08 (zpass_order, off by default): after the DMA that zeroes the block
+                            const PortZpassDump dump{reinterpret_cast<u64>(results),
+                                                     pixel_counter | OcclusionCounterValidMask,
+                                                     u32(num_counter_pairs)};
+                            if (rasterizer->RunInOrder(&RunPortZpassDump, &dump, sizeof(dump),
+                                                       BbToggle::PipelinedMemoryWrites)) {
+                                rasterizer->NotePendingGpuWrite(dump.address, u64(dump.pairs) * 16);
+                            }
+                        } else {
+                            for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
+                                *results = pixel_counter | OcclusionCounterValidMask;
+                            }
                         }
                         pixel_counter += OcclusionCounterStep;
                     }
@@ -1261,7 +1428,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::WaitRegMem: {
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
+                if (InvalidGraphicsWait(wait_reg_mem, count + 1, dcb.size(), regs.reg_array.size())) {
+                    BbPm4Garbage("graphics WAIT_REG_MEM", header->raw, 3,
+                                 static_cast<u32>(opcode), dcb.size());
+                    dcb = {};
+                    continue;
+                }
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
+                if (PortWaitNeverPasses(wait_reg_mem)) {
+                    break;
+                }
                 // Optimization: VO label waits are special because the emulator
                 // will write to the label when presentation is finished. So if
                 // there are no other submits to yield to we can sleep the thread
@@ -1272,6 +1448,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     if (rasterizer) {
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                     }
+                    Route478::Scope label478(Route478::WaitLabel,0,50);
                     vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
                     break;
                 }
@@ -1286,7 +1463,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 // Else the value may come from a fence that thread has yet to write: let it
                 // catch up before yielding to other queues.
+                PortWaitWatch port_watch;
                 while (!wait_reg_mem->Test(regs.reg_array)) {
+                    port_watch.Check(wait_reg_mem, regs.reg_array, "graphics");
                     if (rasterizer && !rasterizer->DrawPipeIdle()) {
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                         continue;
@@ -1537,11 +1716,15 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 
             if (set_data->reg_offset >= 0x200 &&
                 set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4)) {
-                ASSERT(set_size <= sizeof(ComputeProgram));
+                if ((set_data->reg_offset - 0x200) * sizeof(u32) + set_size > sizeof(ComputeProgram)) { // audit 2026-12-05
+                    BbPm4Garbage("compute program write", set_data->reg_offset, 3, 0, set_size / 4);
+                    break;
+                }
                 auto* addr = reinterpret_cast<u32*>(&mapped_queues[vqid + 1].cs_state) +
                              (set_data->reg_offset - 0x200);
                 std::memcpy(addr, header + 2, set_size);
-            } else {
+            } else if (BbRegsFit(Regs::ShRegWordOffset + set_data->reg_offset,
+                                 header->type3.NumWords() - 1)) { // audit 2026-12-05
                 std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
                             header + 2, set_size);
                 // bbport: interleaves with the graphics stream at an unpredictable point, so
@@ -1635,7 +1818,12 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         case PM4ItOpcode::WaitRegMem: {
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
+            if (PortWaitNeverPasses(wait_reg_mem)) {
+                break;
+            }
+            PortWaitWatch port_watch;
             while (!wait_reg_mem->Test(regs.reg_array)) {
+                port_watch.Check(wait_reg_mem, regs.reg_array, "compute");
                 YIELD_ASC(vqid);
             }
             break;
@@ -1665,8 +1853,10 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         default:
-            UNREACHABLE_MSG("Unknown PM4 type 3 opcode {:#x} with count {}",
-                            static_cast<u32>(opcode), header->type3.NumWords());
+            // audit 2026-12-05: garbage in a compute buffer: drop the rest of it (was UNREACHABLE, a stop)
+            BbPm4Garbage("compute buffer", header->raw, 3, static_cast<u32>(opcode), acb.size());
+            next_dw_off = u32(acb.size());
+            break;
         }
 
         acb = NextPacket(acb, next_dw_off);
@@ -1681,6 +1871,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 }
 
 void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
+    const auto enter478=Route478::us();
     auto& queue = mapped_queues[GfxQueueId];
 
     std::shared_ptr<const BbCommandBufferCopy> command_copy;
@@ -1694,6 +1885,8 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
     // the GPU thread needs to pick up work.
     auto* draw_prep = rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
     auto prep_submission = draw_prep ? draw_prep->Build(dcb) : nullptr;
+    const auto prep478=Route478::us();
+    Route478::log(Route478::GfxPrepare,enter478,prep478,(unsigned)dcb.size_bytes(),20);
     std::scoped_lock publish{submit_mutex};
     ++num_submits;
     work_retired = false;
@@ -1709,10 +1902,12 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
         queue.submits.emplace(task.handle);
     }
 
+    Route478::elapsed(Route478::PublishGraphics,prep478,(unsigned)dcb.size_bytes());
     submit_cv.notify_one();
 }
 
 void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
+    const auto prep478=Route478::us();
     ASSERT_MSG(gnm_vqid > 0 && gnm_vqid < NumTotalQueues, "Invalid virtual ASC queue index");
     auto& queue = mapped_queues[gnm_vqid];
 
@@ -1727,6 +1922,7 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
         queue.submits.emplace(task.handle);
     }
 
+    Route478::elapsed(Route478::PublishCompute,prep478,gnm_vqid);
     submit_cv.notify_one();
 }
 

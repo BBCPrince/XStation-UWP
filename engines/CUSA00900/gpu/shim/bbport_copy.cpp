@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
@@ -21,6 +22,34 @@ namespace BbCopy {
 namespace {
 
 thread_local bool in_copy_thread = false;
+
+// Count observations of otherwise invisible work. These record overlap, not
+// proof that either caller subsequently consumed the same data.
+using Counter = unsigned long long;
+struct Observation {
+    std::atomic<Counter> count{0}, last_us{0};
+    void Note() {
+        static const bool enabled=[] {
+            const char* p=std::getenv("BB_FLICKER_DETECT");
+            return p && p[0]=='2';
+        }();
+        if (!enabled) return;
+        last_us.store(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count(),std::memory_order_relaxed);
+        count.fetch_add(1,std::memory_order_release);
+    }
+};
+Observation signal_overlap, wait_overlap;
+
+extern "C" void bb_report_copy_overlaps() {
+    const auto signals=signal_overlap.count.exchange(0,std::memory_order_acquire);
+    const auto waits=wait_overlap.count.exchange(0,std::memory_order_acquire);
+    if (signals || waits) {
+        std::printf("Copy overlap: signals=%llu last_signal_us=%llu waits=%llu last_wait_us=%llu\n",
+            signals,signal_overlap.last_us.load(std::memory_order_relaxed),
+            waits,wait_overlap.last_us.load(std::memory_order_relaxed));
+    }
+}
 
 class Pool {
 public:
@@ -51,6 +80,20 @@ public:
         return !threads.empty();
     }
 
+    // Publish a caller-run batch in the same epoch as worker-run copies.
+    // batch_mutex is still held here, closing the gap between removing the
+    // queued work and making it visible to a concurrent fence or waiter.
+    Counter BeginInline() {
+        std::scoped_lock lk{mutex};
+        ++epochs.back().pending;
+        ++pending;
+        ++inline_pending;
+        return epoch_base + epochs.size() - 1;
+    }
+    void EndInline(Counter epoch) {
+        Complete(epoch, true);
+    }
+
     void Async(std::function<void()> task) {
         {
             std::scoped_lock lk{mutex};
@@ -66,6 +109,8 @@ public:
     /// untouched) when nothing is pending, so the caller runs it after releasing its own locks.
     bool DeferAfterCopies(std::function<void()>& callback) {
         std::unique_lock lk{mutex};
+        if (inline_pending && inline_pending==pending && epochs.size()==1 && !draining)
+            signal_overlap.Note();
         if (epochs.size() > 1 || epochs.back().pending != 0 || draining) {
             epochs.back().callbacks.push_back(std::move(callback));
             epochs.emplace_back();
@@ -88,12 +133,17 @@ public:
 
     void WaitAll() {
         // The waiting thread helps instead of only spinning.
+        bool observed=false;
         while (true) {
             Task task;
             {
                 std::scoped_lock lk{mutex};
                 if (pending == 0 && epochs.size() == 1 && !draining) {
                     return;
+                }
+                if (!observed && inline_pending && inline_pending==pending && epochs.size()==1 && !draining) {
+                    observed=true;
+                    wait_overlap.Note();
                 }
                 if (!async_tasks.empty()) {
                     task = std::move(async_tasks.front());
@@ -157,8 +207,9 @@ private:
 
     /// Retires a task and runs the callbacks of epochs with nothing left, oldest first. One
     /// thread drains at a time so the callbacks keep their order.
-    void Complete(u64 epoch) {
+    void Complete(u64 epoch, bool caller_run=false) {
         std::unique_lock lk{mutex};
+        if (caller_run) --inline_pending;
         --epochs[epoch - epoch_base].pending;
         --pending;
         if (draining) {
@@ -233,6 +284,7 @@ private:
     std::deque<Epoch> epochs; ///< back() is open for new copies
     u64 epoch_base = 0;       ///< epoch number of epochs.front()
     std::size_t pending = 0;
+    std::size_t inline_pending = 0;
     bool draining = false;
 };
 
@@ -268,7 +320,7 @@ std::shared_ptr<std::vector<Item>> TakeBatchLocked() {
     if (batch.queuers & ~(1u << Slot())) {
         cross_flushes.fetch_add(1, std::memory_order_relaxed);
     }
-    if ((n & 2047) == 0) {
+    if ((n & 65535) == 0) { // audit 2026-12-05: was every 2048 (several lines a second, under the lock)
         std::printf("Copy batches: %llu flushed, %llu carried copies queued by another thread\n",
                     n, cross_flushes.load(std::memory_order_relaxed));
     }
@@ -341,17 +393,20 @@ void AfterCopies(std::function<void()> callback) {
 }
 
 void WaitAsync() {
-    // The pending batch runs here: handing it over only to wait for it costs a wakeup. Taken under
-    // the lock, so every batch taken earlier by another thread is already in the pool.
+    // Keep the fast inline path. Neither copies nor callbacks may run under
+    // batch_mutex. Publish completion only after the final write and flush.
     std::shared_ptr<std::vector<Item>> items;
+    Counter epoch{};
     {
         std::scoped_lock lk{batch_mutex};
         items = TakeBatchLocked();
+        if (items) epoch=GetPool().BeginInline();
     }
     if (items) {
         for (const auto& item : *items) {
             item.run(item);
         }
+        GetPool().EndInline(epoch);
     }
     GetPool().WaitAll();
 }

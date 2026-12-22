@@ -1,3 +1,5 @@
+#define ROUTE478_OWNER
+#include "trace478.h"
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport: the process's own memory, for the once-a-minute memory line in the log.
 #include "bbport_process_memory.h"
@@ -62,11 +64,14 @@ void TrimUnusedHeapCaches() {
     const auto now=GetTickCount64();
     if(unavailable || now-last<2000)return;
     last=now;
+    Route478::Scope call478(Route478::HeapCall);
     const auto before=Get();
     const HEAP_OPTIMIZE_RESOURCES_INFORMATION options={HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,0};
+    const auto optimise478=Route478::us();
     const BOOL ok=HeapSetInformation(NULL,HeapOptimizeResources,
         const_cast<HEAP_OPTIMIZE_RESOURCES_INFORMATION*>(&options),sizeof(options));
     const DWORD error=ok ? 0 : GetLastError();
+    Route478::elapsed(Route478::HeapOptimise,optimise478,error);
     const auto after=Get();
     unavailable=!ok;
     std::printf("Host heap cleanup: supported=%u error=%lu private before=%llu KiB after=%llu KiB elapsed=%llu ms\n",

@@ -155,6 +155,23 @@ public:
                image.lru_touched_tick == gc_tick;
     }
 
+    [[nodiscard]] Image& AccessSample(ImageId id) {
+        Image& image=slot_images[id];
+        if(image.lru_touched_tick!=gc_tick)TouchImage(image);
+        return image;
+    }
+    [[nodiscard]] bool CurrentSample(const Image& image) const {
+        const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
+                              .load(std::memory_order_acquire);
+        constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
+        constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
+        return (flags & (Dirty | Registered)) == Registered &&
+               image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
+               image.lru_touched_tick == gc_tick;
+    }
+    void MarkSample(Image& image) {
+        image.tick_accessed_last=scheduler.CurrentTick();
+    }
     /// Updates image contents if it was modified by CPU.
     void UpdateImage(ImageId image_id) {
         // bbport: a clean image already tracked and touched in this GC period needs nothing.

@@ -8,6 +8,7 @@
 // do not produce that pattern; full-screen flashes, black or stale frames do.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,7 @@ namespace Vulkan::BbFlicker {
 constexpr u32 W = 64, H = 36, Cells = W * H, Slots = 8, HudRows = 8;
 struct Meta {
     u64 index = 0, tick = 0, draws = 0, ms = 0, ready_tick = 0, flip = 0;
+    u64 record_us = 0, app_tick = 0;
     u32 frame_id = 0;
     bool reusing = false, game = false;
 };
@@ -34,7 +36,7 @@ struct Thumb {
     Meta meta{};
 };
 struct State {
-    bool init = false, disabled = false;
+    bool init = false, disabled = false, capture_hitches = false;
     VkImage image{};
     VmaAllocation image_alloc{};
     Slot slots[Slots];
@@ -56,6 +58,8 @@ inline u64 NowMs() {
 inline bool Init(const Instance& instance) {
     s.init = true;
     const char* env = std::getenv("BB_FLICKER_DETECT");
+    s.capture_hitches = env && env[0]=='2';
+    if (s.capture_hitches) std::puts("Hitch capture: enabled, 16 thumbnails per window, 24 slots");
     if (env && env[0] == '0') {
         s.disabled = true;
         return false;
@@ -119,6 +123,128 @@ inline u32 MaxDiff(const Thumb& a, const Thumb& b) {
     return m;
 }
 
+// Diagnostic mode 2. A spike may affect several frames or occur while the
+// camera is turning. Save seven preceding thumbnails and eight following
+// ones without requiring a return to the earlier view. The existing log
+// writer consumes the bounded queue. No file operations on the presenter.
+constexpr u32 History = 16, Pre = 7, SavedSlots = 24, Queue = 8;
+// Capture both outcomes of a known first-use transfer. A timestamped
+// frame can be normal and still needs to be saved for comparison.
+inline std::array<std::atomic<u64>,256> mesh_ticks{};
+inline void MarkMesh(u64 tick) {
+    mesh_ticks[tick % mesh_ticks.size()].store(tick,std::memory_order_release);
+}
+inline bool MeshBetween(u64 lo,u64 hi) {
+    if (!lo || hi<=lo || hi-lo>mesh_ticks.size()) return false;
+    for (u64 i=lo+1;i<=hi;++i)
+        if (mesh_ticks[i%mesh_ticks.size()].load(std::memory_order_acquire)==i) return true;
+    return false;
+}
+struct Capture {
+    std::array<Thumb,History> sequence;
+    u64 serial, gap_us;
+    u32 reason;
+};
+struct CaptureRing {
+    std::array<Thumb,History> history;
+    std::array<Capture,Queue> queue;
+    std::atomic<u32> head{0}, tail{0};
+    u64 seen=0, serial=0, last=0, last_gap=0, missed=0;
+    u32 reported=0;
+};
+inline CaptureRing captures{};
+
+// An isolated flash during a pan can have very different pixels before
+// and after. Compare 4x4 block means below the top HUD row. Only queue a
+// review candidate when both transitions dominate the background motion.
+inline bool MovingFlash(const Thumb& a, const Thumb& b, const Thumb& c) {
+    static_assert(W%4==0 && H%4==0);
+    u32 ab=0, bc=0, ac=0;
+    for (u32 y=4; y<H; y+=4) for (u32 x=0; x<W; x+=4) {
+        int sa=0,sb=0,sc=0;
+        for (u32 dy=0; dy<4; ++dy) for (u32 dx=0; dx<4; ++dx) {
+            const auto i=(y+dy)*W+x+dx;
+            sa+=a.y[i]; sb+=b.y[i]; sc+=c.y[i];
+        }
+        ab+=std::abs(sa-sb); bc+=std::abs(sb-sc); ac+=std::abs(sa-sc);
+    }
+    return ab+bc>=ac+16u*W*(H-4) && std::min(ab,bc)>=2u*ac;
+}
+
+inline void Collect(const Thumb& t, bool outlier) {
+    auto& q=captures;
+    q.history[q.seen++ % History]=t;
+    q.reported=((q.reported<<1) | u32(outlier)) & 0xffffu;
+    if (q.seen<History) return;
+    const auto at=[&](u32 i)->const Thumb& {return q.history[(q.seen+i)%History];};
+    const Thumb& cur=at(Pre);
+    const Thumb& prev=at(Pre-1);
+    const u64 gap=cur.meta.record_us-prev.meta.record_us;
+    const bool original=(q.reported & ((1u<<7)|(1u<<6)))!=0;
+    const bool gameplay=std::max({cur.meta.draws,prev.meta.draws,at(Pre+1).meta.draws})>=200;
+    const bool slow=gameplay && gap>=32000;
+    const double delta=gameplay ? Diff(cur,prev,HudRows,H) : 0.0;
+    const bool jump=delta>=17.0;
+    const bool flash=delta>=5.0 && MovingFlash(prev,cur,at(Pre+1));
+    const bool mesh=gameplay && MeshBetween(prev.meta.ready_tick,cur.meta.ready_tick);
+    if (!original && !slow && !jump && !flash && !mesh) return;
+    // De-duplicate adjacent triggers, but always keep a newly severe gap.
+    if (q.last && q.seen-q.last<=6 && !(slow && gap>q.last_gap+15000)) return;
+    const u32 w=q.head.load(std::memory_order_relaxed);
+    if (w-q.tail.load(std::memory_order_acquire)>=Queue) { ++q.missed; return; }
+    Capture& packet=q.queue[w%Queue];
+    for (u32 i=0;i<History;++i) packet.sequence[i]=at(i);
+    packet.serial=++q.serial;
+    packet.gap_us=gap;
+    packet.reason=u32(slow)|u32(jump)*2|u32(original)*4|u32(flash)*8|u32(mesh)*16;
+    q.last=q.seen;
+    q.last_gap=gap;
+    q.head.store(w+1,std::memory_order_release);
+}
+inline bool StoreCapture(const char* dir, const Capture& packet, unsigned id) {
+    char file[1024];
+    if (!dir || !*dir || std::snprintf(file,sizeof(file),"%s/hitch-%02u.ppm",dir,id)>=int(sizeof(file))) return false;
+    FILE* image=std::fopen(file,"wb");
+    if (!image) return false;
+    bool ok=std::fprintf(image,"P6\n%u %u\n255\n",4*W,4*H)>0;
+    for (u32 r=0;r<4;++r) for (u32 y=0;y<H;++y) for (u32 c=0;c<4;++c) {
+        const auto& frame=packet.sequence[r*4+c];
+        ok=ok && std::fwrite(frame.rgb.data()+y*W*3,1,W*3,image)==W*3;
+    }
+    if (std::fclose(image)!=0 || !ok) return false;
+    std::snprintf(file,sizeof(file),"%s/hitch-%02u.csv",dir,id);
+    FILE* csv=std::fopen(file,"wb");
+    if (!csv) return false;
+    ok=std::fprintf(csv,"serial,slot,trigger,frame,app_tick_ms,record_us,gap_us,draws,frame_id,game,reused,ready_tick,submit_tick,scene_delta,hud_delta\n")>0;
+    for (u32 i=0;i<History;++i) {
+        const auto& cur=packet.sequence[i];
+        const auto& prev=packet.sequence[i ? i-1 : i];
+        const auto& m=cur.meta;
+        ok=ok && std::fprintf(csv,"%llu,%u,%u,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%llu,%llu,%.2f,%.2f\n",
+            (unsigned long long)packet.serial,i,i==Pre ? packet.reason : 0u,
+            (unsigned long long)m.index,(unsigned long long)m.app_tick,(unsigned long long)m.record_us,
+            (unsigned long long)(m.record_us-prev.meta.record_us),(unsigned long long)m.draws,
+            m.frame_id,unsigned(m.game),unsigned(m.reusing),(unsigned long long)m.ready_tick,
+            (unsigned long long)m.tick,Diff(cur,prev,HudRows,H),Diff(cur,prev,0,HudRows))>0;
+    }
+    return std::fclose(csv)==0 && ok;
+}
+inline void DrainCaptures() {
+    auto& q=captures;
+    u32 r=q.tail.load(std::memory_order_relaxed);
+    const u32 end=q.head.load(std::memory_order_acquire);
+    while (r!=end) {
+        const auto& packet=q.queue[r%Queue];
+        const auto& m=packet.sequence[Pre].meta;
+        const unsigned id=unsigned((packet.serial-1)%SavedSlots);
+        const bool ok=StoreCapture(std::getenv("BB_GPU_USER_DIR"),packet,id);
+        std::printf("Hitch capture: %s slot=%02u serial=%llu reason=%u frame=%llu gap_us=%llu tick=%llu record_us=%llu\n",
+                    ok ? "saved" : "failed",id,(unsigned long long)packet.serial,packet.reason,
+                    (unsigned long long)m.index,(unsigned long long)packet.gap_us,
+                    (unsigned long long)m.app_tick,(unsigned long long)m.record_us);
+        q.tail.store(++r,std::memory_order_release);
+    }
+}
 inline void WritePpm(const Thumb* const* thumbs, u32 count, u64 index) {
     const char* dir = std::getenv("BB_GPU_USER_DIR");
     if (!dir || !*dir || s.files >= 32) return;
@@ -152,7 +278,7 @@ inline void Report(const char* kind, const Thumb* const* t, u32 count, u32 first
                 (unsigned long long)z.meta.draws, int(b.meta.reusing), int(b.meta.game),
                 b.meta.frame_id, (unsigned long long)b.meta.ready_tick,
                 (unsigned long long)b.meta.tick, (unsigned long long)b.meta.ms);
-    WritePpm(t, count, b.meta.index);
+    if (!s.capture_hitches) WritePpm(t, count, b.meta.index);
 }
 
 inline void Analyze() {
@@ -192,7 +318,9 @@ inline void Process(Slot& slot, const Instance& instance) {
     t.meta = slot.meta;
     ++s.hist_count;
     ++s.frames;
+    const u64 previous_events=s.events;
     Analyze();
+    if (s.capture_hitches) Collect(t,previous_events!=s.events);
 }
 
 inline void Poll(Scheduler& scheduler, const Instance& instance) {
@@ -209,6 +337,9 @@ inline void Poll(Scheduler& scheduler, const Instance& instance) {
     const u64 now = NowMs();
     if (now - s.last_report_ms >= 10000) {
         s.last_report_ms = now;
+        if (s.capture_hitches)
+            std::printf("Hitch capture: queued=%llu missed=%llu\n",
+                        (unsigned long long)captures.serial,(unsigned long long)captures.missed);
         std::printf("Flicker detector: %llu frames analysed, %llu outliers, %llu not sampled\n",
                     (unsigned long long)s.frames, (unsigned long long)s.events,
                     (unsigned long long)s.dropped);
@@ -280,6 +411,11 @@ inline void Record(const Instance& instance, Scheduler& scheduler, vk::CommandBu
     slot.meta.draws = draws - s.last_draws;
     s.last_draws = draws;
     slot.meta.ms = NowMs();
+    if (s.capture_hitches) {
+        slot.meta.record_us=std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        slot.meta.app_tick=BbProcessMemory::TickMilliseconds();
+    }
     slot.meta.ready_tick = ready_tick;
     slot.meta.frame_id = frame_id;
     slot.meta.reusing = reusing;

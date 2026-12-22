@@ -10,6 +10,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/host_shaders/buffer_multi_copy_comp.h"
 #include "bbport_toggles.h"
+#include "read425.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
@@ -155,6 +156,9 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
     static_assert(sizeof(CopyShaderControl) == 12);
     ASSERT(ctl_buf_sharp.GetStride() == sizeof(CopyShaderControl));
     const auto ctl_buf = reinterpret_cast<const CopyShaderControl*>(ctl_buf_sharp.base_address);
+    static_assert(sizeof(Read425::Job::Row) == sizeof(CopyShaderControl));
+    auto* job425 = Read425::Begin(ctl_buf, cs_program.dim_x, src_buf_sharp.base_address,
+                                  dst_buf_sharp.base_address, buf_stride);
 
     static std::vector<vk::BufferCopy> copies;
     copies.clear();
@@ -210,10 +214,15 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
         }
 
         // Obtain buffers for the total source and destination ranges.
+        // A source the GPU wrote is not in guest memory: such a dispatch is not reproducible.
+        if (job425)
+            Read425::Source(job425, buffer_cache.IsRegionGpuModified(
+                src_buf_sharp.base_address + src_offset_min, src_offset_max - src_offset_min));
         const auto [src_buf, src_buf_offset] = buffer_cache.ObtainBuffer(
             src_buf_sharp.base_address + src_offset_min, src_offset_max - src_offset_min, false);
         const auto [dst_buf, dst_buf_offset] = buffer_cache.ObtainBuffer(
             dst_buf_sharp.base_address + dst_offset_min, dst_offset_max - dst_offset_min, true);
+        Read425::mirror = false;
 
         // Apply found buffer base.
         const auto vk_copies = std::span{copies}.subspan(batch_start, batch_end - batch_start);
@@ -231,6 +240,7 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
         batch_start = batch_end;
     }
 
+    Read425::End(job425, runtime.GetScheduler().CurrentTick());
     return true;
 }
 

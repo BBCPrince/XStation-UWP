@@ -15,11 +15,23 @@
 
 int bb_uwp_runtime_main(int argc, char** argv);
 void runtime_memory_reserve(void);
+void runtime_sync_reserve(void);
 uint32_t runtime_thread_tcb_offset(void);
 #include "bb_platform_resource_audit.h"
 extern uint64_t runtime_disabled_optimizations;
 static int runtime_initialized;
 static char runtime_packaged_path[32768];
+
+/* audit 2026-12-05: the log files are buffered; this writes them out every second. */
+extern void bb_drain_hitch_captures(void);
+extern void bb_report_copy_overlaps(void);
+extern void xs478_init(const char*);
+extern void xs478_drain(void);
+static DWORD WINAPI audit_log_flusher(LPVOID unused) {
+    (void)unused;
+    for (;;) { Sleep(1000); bb_drain_hitch_captures(); bb_report_copy_overlaps(); xs478_drain(); fflush(stdout); fflush(stderr); }
+    return 0;
+}
 
 static int setting(const char* name, const char* value) {
     return _putenv_s(name, value) == 0 && SetEnvironmentVariableA(name, value);
@@ -208,6 +220,16 @@ __declspec(dllexport) int __cdecl bb_uwp_run_memory_probe(const char *local) {
     return result;
 }
 
+// Only for single-session comparisons with the private frame recorder.
+// Never change the persistent copy-batching preference. Keep the Vulkan
+// recorder thread active even when decoding and draw execution are serial.
+enum {
+    CompareNoPrep=1, CompareNoPipe=2, CompareNowUploads=4, CompareNowStreams=8,
+    CompareNoRing=16, CompareStandardMemory=32, CompareExactPages=64,
+    CompareNoTextureHelper=128
+};
+static unsigned capture_compare;
+
 __declspec(dllexport) int __cdecl bb_uwp_initialize(const char* local, const char* packaged) {
     if (!local || !packaged || strlen(local) > 30000 || strlen(packaged) > 30000) return 87;
     if (runtime_initialized) return 0;
@@ -225,7 +247,10 @@ __declspec(dllexport) int __cdecl bb_uwp_initialize(const char* local, const cha
         snprintf(icd, sizeof(icd), "%s\\dzn_icd.x86_64.json", packaged) < 0 ||
         snprintf(user, sizeof(user), "%s\\runtime-user", local) < 0) return 87;
     if (!freopen(output, "w", stdout) || !freopen(error, "w", stderr)) return 5;
-    setvbuf(stdout, NULL, _IONBF, 0); setvbuf(stderr, NULL, _IONBF, 0);
+    /* audit 2026-12-05: buffered logs, flushed every second (were unbuffered: ~90 writes per line) */
+    setvbuf(stdout, NULL, _IOFBF, 64*1024); setvbuf(stderr, NULL, _IOFBF, 16*1024);
+    xs478_init(local);
+    { HANDLE t=CreateThread(NULL,64*1024,audit_log_flusher,NULL,0,NULL); if (t) CloseHandle(t); }
     /* Graphics fixtures need the initial route before the guest GPU hook
      * installs the live watcher. Accept only this single A/B bit. */
     unsigned long long copy_toggle_value=0;
@@ -243,7 +268,7 @@ __declspec(dllexport) int __cdecl bb_uwp_initialize(const char* local, const cha
         !setting("BB_UWP_TOUCH_COMMIT", "1") || !setting("BB_UWP_TOUCH_CPU_MIN_MB", "0") ||
         !setting("BB_UWP_PRIVATE_CPU","0") || !setting("BB_UWP_PRIVATE_GPU","0") ||
         !setting("BB_VMA_BLOCK_MB","16") || !setting("BB_GC_BUDGET_MB","2048") ||
-        !setting("BB_GC_IDLE_SECONDS","2") || !setting("BB_GC_DROP_TILED","0") ||
+        !setting("BB_GC_IDLE_SECONDS","10") || !setting("BB_GC_DROP_TILED","0") ||
         !setting("BB_CLEAN_GC_THRESHOLD_MB","3840") || !setting("BB_STREAM_HEADROOM_MB","384") ||
         !setting("BB_STAGING_KEEP_MB","16") ||
         !setting("BB_STAGING_RING_GRACE_FRAMES","0") ||
@@ -253,8 +278,65 @@ __declspec(dllexport) int __cdecl bb_uwp_initialize(const char* local, const cha
         !setting("BB_BUFFER_CLEAN_GC_MB","3840") || !setting("BB_BUFFER_DRAIN_MB","0") ||
         !setting("BB_GUEST_MEMORY_REPORT","0") || !setting("BB_HOST_HEAP_TRIM","1") ||
         !setting("BB_UWP_HOST_PAGE_TOUCH","1") || !setting("BB_MEMORY_ALLOCATION_TRACE","0") ||
-        !setting("BB_ARENA_RETIRE_MB","32") || !setting("BB_BUFFER_CLEAN_IDLE_MS","2000") ||
+        !setting("BB_ARENA_RETIRE_MB","32") || !setting("BB_BUFFER_CLEAN_IDLE_MS","10000") ||
         !setting("BB_BUFFER_WRITEBACK_GC","1")) return 5;
+    unsigned mesh_comparison=0;
+    if (!getenv("BB_FLICKER_DETECT")) { /* 2026-12-09: flicker-detect.txt "1" in the title folder turns the detector on */
+        char flicker_path[32768]; int flicker_on=0;
+        snprintf(flicker_path,sizeof(flicker_path),"%s\\flicker-detect.txt",local);
+        FILE *flicker_file=fopen(flicker_path,"r");
+        if (flicker_file) {
+            const int mode=fgetc(flicker_file);
+            flicker_on=mode=='2' ? 2 : (mode=='1');
+            unsigned test=0;
+            if (mode=='2' && fscanf(flicker_file," test=%u",&test)==1 && test<=32767) {
+                capture_compare=test & 255;
+                mesh_comparison=test >> 8;
+                if (mesh_comparison)
+                    printf("Geometry comparison: test=%u geometry=%u\n",test,mesh_comparison);
+            }
+            fclose(flicker_file);
+        }
+        if (!setting("BB_FLICKER_DETECT",flicker_on==2 ? "2" : flicker_on ? "1" : "0")) return 5;
+        if (flicker_on) puts("UWP: flicker detector on (flicker-detect.txt)");
+    }
+    // Active on ordinary starts, including the native 60 profile. Comparison
+    // flags are read once and only inside a manually armed recording session.
+    if (!setting("BB_EARLY_MESH_SUBMIT",(mesh_comparison&1) ? "0" : "1") ||
+        !setting("BB_REUSE_WARM_MESH",(mesh_comparison&3) ? "0" : "1") ||
+        !setting("BB_INDEXED_PREFIX",(mesh_comparison&7) ? "0" : "1") ||
+        !setting("BB_INDEX_ADJACENT",(mesh_comparison&15) ? "0" : "1") ||
+        !setting("BB_MESH_STORE",(mesh_comparison&31) ? "0" : "1") ||
+        !setting("BB_PACKED_BINDINGS",(mesh_comparison&32) ? "0" : "1")) return 5;
+    printf("UWP: early mesh submission=%u, reuse unchanged inputs=%u\n",
+           (mesh_comparison&1) ? 0u : 1u,(mesh_comparison&3) ? 0u : 1u);
+    printf("UWP: indexed vertex bounds=%u adjacent allocation=%u\n",
+           (mesh_comparison&7) ? 0u : 1u,(mesh_comparison&15) ? 0u : 1u);
+    printf("UWP: packed mesh storage=%u\n",(mesh_comparison&31) ? 0u : 1u);
+    printf("UWP: packed descriptor payloads=%u\n",(mesh_comparison&32) ? 0u : 1u);
+    if (capture_compare) {
+        uint64_t disabled=copy_toggle_value;
+        if (capture_compare&CompareNowUploads) disabled|=256;
+        if (capture_compare&CompareNowStreams) disabled|=16384;
+        if (capture_compare&CompareNoRing) disabled|=1ull<<36;
+        if (capture_compare&CompareExactPages) disabled|=4|64|65536;
+        if (capture_compare&CompareNoTextureHelper) disabled|=1ull<<34;
+        // Freeze this comparison until process exit. No mid-packet changes.
+        if (!setting("BB_TOGGLE_FILE","")) return 5;
+        __atomic_store_n(&runtime_disabled_optimizations,disabled,__ATOMIC_RELEASE);
+        printf("Capture comparison: test=%u mask=%llu\n",capture_compare,(unsigned long long)disabled);
+    }
+    { /* audit 2026-12-05: cleanups from 900 MiB below the app limit (were 3840, below normal play) */
+        APP_MEMORY_INFORMATION app={0};
+        if (GetProcessInformation(GetCurrentProcess(),ProcessAppMemoryInfo,&app,sizeof(app))) {
+            const unsigned long long limit_mb=(unsigned long long)((app.TotalCommitUsage+app.AvailableCommit)>>20);
+            if (limit_mb>=3072 && limit_mb<=16384) {
+                char mb[32]; snprintf(mb,sizeof(mb),"%llu",limit_mb-900);
+                if (!setting("BB_CLEAN_GC_THRESHOLD_MB",mb) || !setting("BB_BUFFER_CLEAN_GC_MB",mb)) return 5;
+                printf("UWP: memory cleanups from %s MiB (app limit %llu MiB), idle 10 s\n",mb,limit_mb);
+            }
+        }
+    }
     /* Opt-in PC profiling: correlate named VMA allocations with OS tracing.
      * Keep this off in normal gameplay; detailed allocator walks cost time. */
     char profile_path[32768];
@@ -284,17 +366,55 @@ __declspec(dllexport) int __cdecl bb_uwp_initialize(const char* local, const cha
         cpu_profile_enabled=fgetc(cpu_profile_file)=='1';
         fclose(cpu_profile_file);
     }
+    if (mesh_comparison&64) cpu_profile_enabled=1;
     if(!setting("BB_CPU_PROFILE",cpu_profile_enabled ? "1" : "0"))return 5;
     if(cpu_profile_enabled)puts("UWP: aggregate CPU renderer timers enabled; overlapping thread times are not a critical-path breakdown");
     snprintf(profile_path,sizeof(profile_path),"%s\\descriptor-updates.txt",local);
     FILE *descriptor_file=fopen(profile_path,"r");
-    int deferred_descriptors=0;
+    // Native 60 is exclusive to Bloodborne. The host persists 30 for FSR.
+    snprintf(profile_path,sizeof(profile_path),"%s\\frame-limit.txt",local);
+    FILE *fps_file=fopen(profile_path,"r");
+    int target=0;
+    if(fps_file) {
+        if(fscanf(fps_file,"%d",&target)!=1)target=0;
+        fclose(fps_file);
+    }
+    const char *frame_gen=getenv("BB_FRAME_GEN");
+    const int native_cpu=target==60 && (!frame_gen || strcmp(frame_gen,"fsr3")!=0);
+    if (!setting("BB_XS_NATIVE_60",native_cpu ? "1" : "0")) return 5;
+    int deferred_descriptors=native_cpu;
     if(descriptor_file) {
         deferred_descriptors=fgetc(descriptor_file)=='1';
         fclose(descriptor_file);
     }
-    if(!setting("BB_DEFER_DESCRIPTOR_UPDATES",deferred_descriptors ? "1" : "0"))return 5;
-    printf("UWP: descriptor updates=%s\n",deferred_descriptors ? "recording-thread experiment" : "immediate");
+    const char *fast=native_cpu && !(capture_compare&CompareStandardMemory) ? "1" : "0";
+    // Optional per-title controls. Bit 0 paces background paging, bit 1 lets
+    // large buffer retirements complete asynchronously with enough headroom.
+    // Bit 2 streams CPU-owned reads across large arena boundaries.
+    unsigned streaming=native_cpu ? 7u : 0u;
+    if(native_cpu) {
+        snprintf(profile_path,sizeof(profile_path),"%s\\native-streaming.txt",local);
+        FILE *config=fopen(profile_path,"r");
+        if(config) {
+            unsigned value=0;
+            if(fscanf(config,"%u",&value)==1 && value<=7) streaming=value;
+            fclose(config);
+        }
+        printf("UWP: native streaming %u (pager=%u, buffer retirement=%u, crossing reads=%u)\n",
+               streaming,streaming&1u,(streaming>>1)&1u,streaming>>2);
+    }
+    if(!setting("BB_PAGER_PACE_READS",streaming&1 ? "1" : "0") ||
+       !setting("BB_STREAM_CROSSING_READS",streaming&4 ? "1" : "0") ||
+       !setting("BB_ARENA_RETIRE_HEADROOM",streaming&2 ? "1" : "0"))return 5;
+    if(!setting("BB_DEFER_DESCRIPTOR_UPDATES",deferred_descriptors ? "1" : "0") ||
+       !setting("BB_UPLOAD_SHORT_RETRY",fast) ||
+       !setting("BB_PROTECT_SHORT_RETRY",fast) ||
+       !setting("BB_UPLOAD_MAP_HINTS",fast) ||
+       !setting("BB_PROTECT_FIRST",fast) ||
+       !setting("BB_COMPACT_READ_VIEWS",fast) ||
+       !setting("BB_PACKED_REGISTERS",fast))return 5;
+    printf("UWP: descriptor updates=%s\n",deferred_descriptors ? "recording thread" : "immediate");
+    if(native_cpu) puts("UWP: native CPU path enabled");
     snprintf(profile_path,sizeof(profile_path),"%s\\recorder-priority.txt",local);
     FILE *priority_file=fopen(profile_path,"r");
     int recorder_priority=0;
@@ -344,7 +464,7 @@ __declspec(dllexport) int __cdecl bb_uwp_initialize(const char* local, const cha
     if(arena_policy_file) {
         const int enabled=fgetc(arena_policy_file)=='1';fclose(arena_policy_file);
         if(!setting("BB_DENSE_GROWTH_PADDING",enabled ? "1" : "0"))return 5;
-        printf("UWP: bounded dense arena growth padding=%d (8 MiB active/pending budget)\n",enabled);
+        printf("UWP: bounded dense arena growth padding=%d (arena-growth-padding.txt; on by default since 2026-12-05)\n",enabled);
     }
     snprintf(backend_path,sizeof(backend_path),"%s\\memory-backend.txt",local);
     FILE *backend_file=fopen(backend_path,"r");
@@ -389,6 +509,7 @@ __declspec(dllexport) int __cdecl bb_uwp_initialize(const char* local, const cha
     }
     runtime_memory_reserve();
     printf("Guest TCB slot reserved at TEB offset 0x%x\n",runtime_thread_tcb_offset());
+    runtime_sync_reserve();
     runtime_initialized = 1;
     printf("Guest virtual reservation policy initialized before renderer startup.\n");
     return 0;
@@ -421,16 +542,20 @@ __declspec(dllexport) int __cdecl bb_uwp_run_game(const char *local,const char *
     if (update_109) {
         // See docs/WINDOWS_TROUBLESHOOTING.md: keep submitted commands alive
         // while decoded, and use the serial binding path for the 1.09 test.
-        if (!setting("BB_COPY_GPU_BUFFERS","1") || !setting("BB_DRAW_PIPE","1") ||
-            !setting("BB_PREP_WORKERS","3")) return 5;
-        puts("UWP: 1.09 ordered parallel submissions: command snapshots on, draw pipeline on, 3 preparation workers; retirement publication synchronized");
+        const char *pipe=(capture_compare&CompareNoPipe) ? "0" : "1";
+        const char *prep=(capture_compare&CompareNoPrep) ? "0" : "3";
+        if (!setting("BB_COPY_GPU_BUFFERS","1") || !setting("BB_DRAW_PIPE",pipe) ||
+            !setting("BB_PREP_WORKERS",prep)) return 5;
+        printf("UWP: 1.09 ordered parallel submissions: command snapshots on, draw pipeline %s, %s preparation workers; retirement publication synchronized\n",*pipe=='1' ? "on" : "off",prep);
     }
     const char *boot_folder=update_109 ? "GameBoot109" : "GameBoot";
     char scene_path[32768],scene[32]={0};
     snprintf(scene_path,sizeof(scene_path),"%s\\scene-resolution.txt",local);
     FILE *scene_file=fopen(scene_path,"r");
     if(scene_file) { fgets(scene,sizeof(scene),scene_file);fclose(scene_file); }
-    const int scene_540=update_109 && !strncmp(scene,"540p",4);
+    scene[strcspn(scene,"\r\n")]=0;
+    const int scene_720=update_109 && !strcmp(scene,"720p");
+    const int scene_540=update_109 && !scene_720;
     const char *render_res=scene_540 ? "960x540" : "1280x720";
     if(!setting("BB_RENDER_RES",update_109 ? render_res : "") ||
        !setting("BB_OUTPUT_RES",update_109 ? "1920x1080" : ""))return 5;
@@ -446,11 +571,23 @@ __declspec(dllexport) int __cdecl bb_uwp_run_game(const char *local,const char *
         printf("UWP: using private version-matched red-zone guarded boot image for CPU first-touch testing\n");
     }
     snprintf(content,sizeof(content),"%s\\%s\\content.bin",packaged,boot_folder);
-    snprintf(patches,sizeof(patches),"%s\\%s\\%s",packaged,boot_folder,scene_540 ? "patches-540p.bin" : "patches.bin");
-    if(scene_540) {
+    /* The original 1.09 game folders can contain two identical 540p tables.
+     * Get the distinct 720p table from the installed app, including for USB games. */
+    if (scene_720) {
+        wchar_t location[32768];
+        DWORD count=GetEnvironmentVariableW(L"BB_XS_PATCH_720",location,32768);
+        if (!count || count>=32768 ||
+            !WideCharToMultiByte(CP_UTF8,0,location,-1,patches,sizeof(patches),NULL,NULL)) {
+            fputs("UWP: 720p scene table path unavailable\n",stderr);return 2;
+        }
+    } else {
+        snprintf(patches,sizeof(patches),"%s\\%s\\%s",packaged,boot_folder,scene_540 ? "patches-540p.bin" : "patches.bin");
+    }
+    if(update_109) {
         FILE *scene_patch=fopen(patches,"rb");
-        if(!scene_patch) { fputs("UWP: selected 540p scene requires its matching prepared patches\n",stderr);return 2; }
+        if(!scene_patch) { fprintf(stderr,"UWP: missing matching scene table for %s\n",render_res);return 2; }
         fclose(scene_patch);
+        printf("XsScene467 render=%s ui=1920x1080 table=%s\n",render_res,scene_720 ? "package720" : "game540");
     }
     snprintf(game,sizeof(game),"%s\\%s",packaged,update_109 ? "GameData109" : "GameData");
     if(!setting("BB_APP0_DIR",game))return 5; /* XStation 2026-11-16: the cache recipe reads the game's shaders */
@@ -508,6 +645,12 @@ __declspec(dllexport) int __cdecl bb_uwp_run_game(const char *local,const char *
         if(!strncmp(mode,"30sw",4)) {
             if(!setting("BB_FPS_LIMIT","30"))return 5;
             puts("UWP: frame limit 30 FPS, software limiter only (comparison)");
+        } else if(!strncmp(mode,"30",2) && getenv("BB_FRAME_GEN") && !strcmp(getenv("BB_FRAME_GEN"),"fsr3")) {
+            /* XStation 2026-12-01: frame generation shows two images per game frame: every vblank (sync interval 1),
+               the game held at 30 by the software limiter. */
+            if(!setting("BB_FPS_LIMIT","30") || !setting("BB_PRESENT_MODE","Fifo") ||
+               !setting("BB_DXGI_SYNC_INTERVAL","1"))return 5;
+            puts("UWP: frame limit 30 FPS for the game, frame generation shows 60 (FIFO, DXGI sync interval 1)");
         } else if(!strncmp(mode,"30",2)) {
             if(!setting("BB_FPS_LIMIT","30") || !setting("BB_PRESENT_MODE","Fifo") ||
                !setting("BB_DXGI_SYNC_INTERVAL","2"))return 5;

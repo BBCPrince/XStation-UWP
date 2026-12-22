@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstdio>
+#include <string>
+extern "C" __declspec(dllimport) unsigned long long __stdcall GetTickCount64(void); // audit round 3
 
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -11,7 +14,16 @@ namespace Vulkan {
 
 void GpuProfiler::Init(const Instance& instance, Scheduler& scheduler) {
     const char* env = std::getenv("BB_GPU_PROFILE");
-    if (!env || env[0] != '1' || instance_ptr) {
+    bool on = env && env[0] == '1';
+    if (!on) { // audit round 3: or game-user/gpu-profile.txt
+        if (const char* dir = std::getenv("BB_GPU_USER_DIR"); dir && *dir) {
+            if (FILE* file = std::fopen((std::string{dir} + "\\gpu-profile.txt").c_str(), "rb")) {
+                std::fclose(file);
+                on = true;
+            }
+        }
+    }
+    if (!on || instance_ptr) {
         return;
     }
     instance_ptr = new GpuProfiler(instance, scheduler);
@@ -80,6 +92,40 @@ void GpuProfiler::Collect(u32 which) {
         vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
     if (result != vk::Result::eSuccess) {
         return;
+    }
+    { // audit round 3: a slow frame on its own line
+        static u64 previous_end = 0;
+        if (count >= 2) {
+            const double frame_ms = double(stamps[count - 1] - stamps[0]) * period_ns / 1e6;
+            const double gap_ms = previous_end && stamps[0] > previous_end
+                                      ? double(stamps[0] - previous_end) * period_ns / 1e6 : 0.0;
+            previous_end = stamps[count - 1];
+            if (frame_ms > 100.0 || gap_ms > 100.0) {
+                u32 top[3] = {0, 0, 0};
+                double top_ms[3] = {-1.0, -1.0, -1.0};
+                for (u32 i = 0; i + 1 < count; ++i) {
+                    const double ms = double(stamps[i + 1] - stamps[i]) * period_ns / 1e6;
+                    for (u32 j = 0; j < 3; ++j) {
+                        if (ms > top_ms[j]) {
+                            for (u32 k = 2; k > j; --k) {
+                                top_ms[k] = top_ms[k - 1];
+                                top[k] = top[k - 1];
+                            }
+                            top_ms[j] = ms;
+                            top[j] = i;
+                            break;
+                        }
+                    }
+                }
+                std::printf("GPU profile: slow frame %.1f ms, GPU gap before it %.1f ms, %u segments, tick=%llu (4 frames late);"
+                            " %.1f ms #%u %s; %.1f ms #%u %s; %.1f ms #%u %s\n", frame_ms, gap_ms, count - 1,
+                            (unsigned long long)GetTickCount64(),
+                            top_ms[0], top[0], top_ms[0] >= 0 ? described[keys[which][top[0]]].c_str() : "",
+                            top_ms[1], top[1], top_ms[1] >= 0 ? described[keys[which][top[1]]].c_str() : "",
+                            top_ms[2], top[2], top_ms[2] >= 0 ? described[keys[which][top[2]]].c_str() : "");
+                std::fflush(stdout);
+            }
+        }
     }
     for (u32 i = 0; i + 1 < count; ++i) {
         const double ms = double(stamps[i + 1] - stamps[i]) * period_ns / 1e6;

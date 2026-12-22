@@ -22,6 +22,9 @@
 #include <time.h>
 #include <math.h>
 #include <SDL3/SDL.h>
+/* audit 2026-12-05: no windows.h here (it clashes with the pad names) */
+__declspec(dllimport) void *__stdcall GetModuleHandleA(const char *);
+__declspec(dllimport) void *__stdcall GetProcAddress(void *, const char *);
 #include <sys/stat.h>
 #include "uwp_host.h"
 
@@ -440,6 +443,26 @@ static const InputConfig *active_config(void) {
     return loaded_config ? loaded_config : &default_config;
 }
 
+/* audit 2026-12-05: the Xbox pad path sent the touchpad button with no touch, which the game reads as the left
+ * half. Same rule as the PC's Back combo: View + d-pad left/right clicks that half while held (the d-pad press
+ * is not passed on), View alone clicks the left half for 150 ms when released. */
+static void audit_uwp_touch(PadData *d) {
+    static int was_down, combo;
+    static uint64_t click_until;
+    const int down=(d->buttons&BTN_TOUCHPAD)!=0;
+    int side=-1;
+    d->buttons&=~(uint32_t)BTN_TOUCHPAD;
+    if (down) {
+        if (!was_down) combo=0;
+        const int left=(d->buttons&BTN_LEFT)!=0, right=(d->buttons&BTN_RIGHT)!=0;
+        if (left || right) { side=right ? 1 : 0; combo=1; d->buttons&=~(uint32_t)(BTN_LEFT|BTN_RIGHT); }
+    } else if (was_down && !combo) {
+        click_until=d->timestamp+150000;
+    }
+    was_down=down;
+    if (side<0 && d->timestamp<click_until) side=0;
+    if (side>=0) touch_click(d,side);
+}
 static void sample_host(PadData *d) {
     memset(d,0,sizeof(*d));
     d->left_x=d->left_y=d->right_x=d->right_y=128;
@@ -447,12 +470,14 @@ static void sample_host(PadData *d) {
     d->connected=1; d->connected_count=connected_count ? connected_count : 1;
     d->timestamp=now_us();
     BbUwpPad uwp={0};
+    if (bbgpu_overlay_captures_input()) return; /* audit 2026-12-05: settings menu open: neutral input, on the Xbox too */
     if (bbgpu_uwp_input(&uwp)) {
         d->buttons=uwp.buttons;
         d->left_x=uwp.left_x; d->left_y=uwp.left_y;
         d->right_x=uwp.right_x; d->right_y=uwp.right_y;
         d->l2=uwp.l2; d->r2=uwp.r2;
         d->connected=uwp.connected;
+        audit_uwp_touch(d);
         return;
     }
     SDL_Gamepad *g=current_gamepad();
@@ -762,6 +787,19 @@ static ABI int32_t pad_info(int32_t handle, ControllerInfo *info) {
 static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     if (!param) return ERR_INVALID_ARG;
+    /* audit 2026-12-05: on the Xbox the pad belongs to XStation, which exports xstation_pad_vibrate. */
+    if (bbgpu_uwp_active()) {
+        typedef void (__cdecl *Vibrate)(uint8_t, uint8_t);
+        static Vibrate vibrate;
+        static int looked;
+        if (!looked) {
+            looked=1;
+            vibrate=(Vibrate)(void *)GetProcAddress(GetModuleHandleA(NULL),"xstation_pad_vibrate");
+            printf("Runtime: pad rumble %s\n",vibrate ? "through XStation" : "unavailable (XStation without xstation_pad_vibrate)");
+        }
+        if (vibrate) vibrate(param[0],param[1]);
+        return 0;
+    }
     pthread_mutex_lock(&lock);
     SDL_Gamepad *g=current_gamepad();
     if (g) SDL_RumbleGamepad(g,(uint16_t)(param[0]*257),(uint16_t)(param[1]*257),1000);

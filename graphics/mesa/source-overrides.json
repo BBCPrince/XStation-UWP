@@ -16,7 +16,7 @@
     },
     {
       "file": "dzn_descriptor_set.c",
-      "sha256": "b031bcee71ed51395e2af3678c3208ef248b216fed947d1b8a23e51797d78708"
+      "sha256": "e2a32b3eac587044513be87a7680edb645e58163ca64f43b227ed2f5a5ea440b"
     },
     {
       "file": "dzn_device.c",

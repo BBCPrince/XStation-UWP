@@ -1,3 +1,4 @@
+#include "ready401.h"
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -20,6 +21,26 @@ extern "C" void runtime_memory_report_committed(void);
 #endif
 
 namespace VideoCore {
+static thread_local bool optionalMesh477=false;
+std::unique_ptr<Buffer> TryMesh477(const Vulkan::Instance& instance) {
+    struct Reset {~Reset(){optionalMesh477=false;}} reset;
+    optionalMesh477=true;
+    auto b=std::make_unique<Buffer>(instance,0,XsReady401::Bytes,MemoryType::Stream,XsReady401::Label);
+    if(!b->Handle() || b->mapped_data.size()!=XsReady401::Bytes || !b->is_coherent)return {};
+    return b;
+}
+bool XsShareArenaMemory();
+namespace {
+thread_local const vk::BufferCreateInfo* share_placement = nullptr;
+struct ArenaPlacement {
+    const vk::BufferCreateInfo* saved;
+    explicit ArenaPlacement(const vk::BufferCreateInfo* key) : saved(share_placement) {
+        share_placement=key;
+    }
+    ~ArenaPlacement(){share_placement=saved;}
+};
+}
+
 
 std::string_view BufferTypeName(MemoryType type) {
     switch (type) {
@@ -98,7 +119,14 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
     const bool with_bda = bool(buffer_ci.usage & vk::BufferUsageFlagBits::eShaderDeviceAddress);
     if (mem_type != MemoryType::Sparse) {
         const VmaAllocationCreateFlags bda_flag =
-            with_bda ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
+            // VMA uses VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT on shared blocks
+            // (allocator creation flag set in vk_instance.cpp). A mandatory
+            // dedicated allocation from the driver still takes precedence.
+            ((with_bda && share_placement!=&buffer_ci) ||
+             (mem_type==MemoryType::Stream && buffer_ci.size==XsReady401::Bytes &&
+              buffer_ci.usage==(vk::BufferUsageFlagBits::eVertexBuffer |
+                               vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eTransferSrc)))
+                 ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
         const VmaAllocationCreateInfo alloc_ci = {
             .flags =
                 VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | bda_flag | MemoryUsageVmaFlags(mem_type),
@@ -113,6 +141,12 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
         VkBuffer unsafe_buffer{};
         VkResult result = vmaCreateBuffer(allocator, &buffer_ci_unsafe, &alloc_ci, &unsafe_buffer,
                                           &allocation, out_alloc_info);
+        // Speculative storage must never force an over-budget retry or
+        // enter the fatal demand-allocation path.
+        if (optionalMesh477 && result!=VK_SUCCESS) {
+            allocation={};buffer=nullptr;
+            return;
+        }
         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
             // bbport: VRAM full: past the budget, in system memory if need be (see image.cpp).
             Vulkan::NoteOverBudget("buffer");
@@ -169,9 +203,17 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
     : cpu_addr{cpu_addr_}, size_bytes{size_bytes_}, mem_type{mem_type_},
       buffer{instance.GetDevice(), instance.GetAllocator()} {
 
+    // The immutable mesh store supplies only IA inputs. Dozen translates
+    // storage or device-address usage into a D3D12 UAV and, when bindless,
+    // shader descriptor slots. No shader or GPU writer sees these buffers.
+    // Check the unique call-site token, not a matching text or allocation size.
+    const bool mesh401=debug_name.data()==XsReady401::Label && cpu_addr==0 &&
+        mem_type==MemoryType::Stream && size_bytes==XsReady401::Bytes;
+    const auto read401=vk::BufferUsageFlagBits::eVertexBuffer |
+                       vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eTransferSrc;
     vk::BufferCreateInfo buffer_ci = {
         .size = size_bytes,
-        .usage = AllFlags,
+        .usage = mesh401 ? read401 : AllFlags,
         .sharingMode = vk::SharingMode::eExclusive,
     };
     VmaAllocationInfo alloc_info{};
@@ -179,9 +221,37 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
                                              BufferTypeName(mem_type), cpu_addr, size_bytes,
                                              debug_name);
     const BbMemoryLedger::Scope ledger_owner{allocation_name};
-    buffer.Create(buffer_ci, mem_type, &alloc_info);
+    const bool placement = cpu_addr && size_bytes && size_bytes<=2_MB &&
+        (mem_type==MemoryType::DeviceLocal || mem_type==MemoryType::HostCached) &&
+        (instance.IsIntegrated() || std::getenv("BB_GPU_USER_DIR")) && XsShareArenaMemory();
+    {
+        ArenaPlacement scope{placement ? &buffer_ci : nullptr};
+        buffer.Create(buffer_ci, mem_type, &alloc_info);
+    }
+    if(optionalMesh477 && !buffer.allocation)return;
+    if(placement && buffer.allocation){
+        static std::atomic<unsigned> shared_count{0},solo_count{0};
+        VmaAllocationInfo2 a{};
+        vmaGetAllocationInfo2(instance.GetAllocator(),buffer.allocation,&a);
+        auto& count=a.dedicatedMemory ? solo_count : shared_count;
+        if((count.fetch_add(1,std::memory_order_relaxed)&255)==0){
+            std::printf("XsPlace grouped=%u dedicated=%u heapKiB=%llu offsetKiB=%llu sizeKiB=%llu kind=%u\n",
+                shared_count.load(),solo_count.load(),(unsigned long long)(a.blockSize>>10),
+                (unsigned long long)(alloc_info.offset>>10),(unsigned long long)(alloc_info.size>>10),
+                unsigned(mem_type));
+        }
+    }
     if (buffer.allocation) {
         vmaSetAllocationName(instance.GetAllocator(), buffer.allocation, allocation_name.c_str());
+        if(mesh401){
+            static std::atomic<bool> reported{false};
+            if(!reported.exchange(true,std::memory_order_relaxed)){
+                VmaAllocationInfo2 info{};
+                vmaGetAllocationInfo2(instance.GetAllocator(),buffer.allocation,&info);
+                std::printf("XsMeshInput usage=%u dedicated=%u mapped=%d\n",unsigned(buffer_ci.usage),
+                            unsigned(info.dedicatedMemory),int(alloc_info.pMappedData!=nullptr));
+            }
+        }
         if(const char* trace=std::getenv("BB_MEMORY_ALLOCATION_TRACE");trace && trace[0]=='1' && size_bytes>=8_MB) {
             VmaTotalStatistics stats{};vmaCalculateStatistics(instance.GetAllocator(),&stats);
             std::printf("GPU allocation create: %llu KiB %s; VMA total %llu KiB\n",(unsigned long long)(size_bytes>>10),allocation_name.c_str(),(unsigned long long)(stats.total.statistics.allocationBytes>>10));

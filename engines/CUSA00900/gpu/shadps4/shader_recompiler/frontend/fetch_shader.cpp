@@ -11,7 +11,6 @@
 
 extern thread_local bool g_shader_prebuild_test;
 extern thread_local const void* g_shader_fake_fetch;
-
 namespace Shader::Gcn {
 
 /**
@@ -52,16 +51,17 @@ const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base) {
     return code;
 }
 
-std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
+const std::optional<FetchShaderData>& BorrowFetchShader(const Shader::Info& info) {
     if (!info.has_fetch_shader) {
-        return std::nullopt;
-    }
-    // XStation 2026-11-16: the game makes fetch shaders; without it, the recorded one.
-    if (g_shader_prebuild_test) {
-        return g_shader_fake_fetch ? *static_cast<const FetchShaderData*>(g_shader_fake_fetch)
-                                   : FetchShaderData{};
+        static const std::optional<FetchShaderData> none{};
+        return none;
     }
 
+    if(g_shader_prebuild_test) {
+        static thread_local std::optional<FetchShaderData> stored;
+        stored = g_shader_fake_fetch ? *static_cast<const FetchShaderData*>(g_shader_fake_fetch) : FetchShaderData{};
+        return stored;
+    }
     const auto* code = GetFetchShaderCode(info, info.fetch_shader_sgpr_base);
 
     // bbport: the pipeline cache parses the fetch shader on every draw. Results are cached
@@ -69,7 +69,7 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
     // much cheaper than decoding it again.
     struct CachedParse {
         std::vector<u32> code;
-        FetchShaderData data;
+        std::optional<FetchShaderData> data;
     };
     thread_local std::unordered_map<const u32*, CachedParse> cache;
     if (const auto it = cache.find(code);
@@ -138,8 +138,13 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
     if (cache.size() >= 4096) {
         cache.clear();
     }
-    cache[code] = CachedParse{std::vector<u32>(code, code_slice.position()), data};
-    return data;
+    auto& entry=cache[code];
+    entry=CachedParse{std::vector<u32>(code, code_slice.position()), std::move(data)};
+    return entry.data;
+}
+
+std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
+    return BorrowFetchShader(info);
 }
 
 } // namespace Shader::Gcn

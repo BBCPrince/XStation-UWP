@@ -1,4 +1,9 @@
+#include "first480.h"
+#include "batch402.h"
+#include "upload471.h"
+#include <chrono>
 #include "bbport_process_memory.h"
+#include "clear396.h"
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -22,7 +27,52 @@
 
 #include <vulkan/vulkan_format_traits.hpp>
 
+#include <chrono>
+extern "C" __declspec(dllimport) unsigned long long __stdcall GetTickCount64();
+namespace VideoCore {void NoteMappedWrite(const Vulkan::Scheduler*,const Buffer*,u64,u64);}
 namespace Vulkan {
+namespace RowUpload {
+struct Counts {
+    u64 attempts=0, dispatch=0, aliased=0, rows=0, saved=0, bytes=0, time=0, max=0, calls=0, rejects=0;
+};
+static thread_local Counts counts;
+int Mode() {
+    static const int value=[] {
+        const auto* dir=std::getenv("BB_GPU_USER_DIR");
+        int mode=1;
+        if (dir) {
+            const auto file=std::string(dir)+"\\row-upload-test.txt";
+            if (auto* f=std::fopen(file.c_str(),"rb")) {
+                const int c=std::fgetc(f);
+                std::fclose(f);
+                if(c>='0' && c<='3')mode=c-'0';
+            }
+        }
+        std::printf("Texture row compute: mode=%d\n",mode);
+        return mode;
+    }();
+    return value;
+}
+static void Publish(){
+    if (!(Mode()&2))return;
+    static thread_local auto previous=GetTickCount64();
+    const auto now=GetTickCount64();
+    if (now-previous<500)return;
+    auto& c=counts;
+    std::printf("Rows %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+        previous,now,c.attempts,c.dispatch,c.aliased,c.rows,c.saved,c.bytes,c.calls,c.time,c.max,c.rejects);
+    previous=now;c={};
+}
+
+void Note(u32 rows, u32 saved, u64 padding) {
+    Publish();
+    ++counts.dispatch;
+    counts.rows += rows;
+    counts.saved += saved;
+    counts.bytes += padding;
+}
+}
+
 
 static vk::ImageType ConvertImageType(AmdGpu::ImageType type) noexcept {
     switch (type) {
@@ -119,6 +169,7 @@ Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
 
 void Runtime::TickFrame() {
     staging_pool.TickFrame();
+    XsUpload471::stats.report(BbProcessMemory::TickMilliseconds());
 }
 
 void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
@@ -173,33 +224,27 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
 }
 
 void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32 value) {
-    scheduler.EndRendering();
-
-    if (IsBufferAccessed(dst, offset, size, true)) {
-        FlushBarriers();
-    }
-
-    scheduler.Record([handle = dst->Handle(), offset, size, value](vk::CommandBuffer cmdbuf) {
-        cmdbuf.fillBuffer(handle, offset, size, value);
-    });
-
-    AccessBuffer(dst, offset, size, vk::PipelineStageFlagBits2::eClear,
-                 vk::AccessFlagBits2::eTransferWrite);
+    // Dozen maps a fresh upload allocation on the recorder for vkCmdFillBuffer.
+    // Reuse the same mapped staging ring as the other renderer uploads. A
+    // four-byte reset now costs four bytes, regardless of driver block size.
+    ASSERT(dst && offset <= dst->SizeBytes());
+    if (size == VK_WHOLE_SIZE) size = (dst->SizeBytes() - offset) & ~u64{3};
+    ASSERT((offset | size) % 4 == 0 && size <= dst->SizeBytes() - offset);
+    if (!size) return;
+    const u64 pattern = XsClear::PatternSize(size);
+    const auto upload = staging_pool.Request(pattern, VideoCore::MemoryType::HostUncached, 4);
+    ASSERT_MSG(upload.mapped && upload.buffer != dst && upload.size >= pattern,
+               "Fill requires an independent mapped upload region");
+    XsClear::Write(upload.mapped, pattern, value);
+    upload.Flush();
+    // CopyBuffer copies the regions into the recording arena and orders both
+    // buffers with its normal transfer barriers. No staging pointer escapes.
+    XsClear::Send<vk::BufferCopy>(upload.offset, offset, size,
+        [&](const vk::BufferCopy* c, unsigned n) { CopyBuffer(upload.buffer, dst, {c, n}); });
 }
 
 void Runtime::InlineData(VideoCore::Buffer* dst, u64 offset, u32 value) {
-    scheduler.EndRendering();
-
-    if (IsBufferAccessed(dst, offset, sizeof(value), true)) {
-        FlushBarriers();
-    }
-
-    scheduler.Record([handle = dst->Handle(), offset, value](vk::CommandBuffer cmdbuf) {
-        cmdbuf.updateBuffer(handle, offset, sizeof(value), &value);
-    });
-
-    AccessBuffer(dst, offset, sizeof(value), vk::PipelineStageFlagBits2::eCopy,
-                 vk::AccessFlagBits2::eTransferWrite);
+    FillBuffer(dst, offset, sizeof(value), value);
 }
 
 bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
@@ -241,6 +286,28 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
     SetBackingSamples(dst, dst->info.num_samples, false);
     scheduler.EndRendering();
     const TransferMark mark{*this, "image upload", *dst};
+    // Only the first complete transfer into this UID may replace zeroes.
+    // Any partial upload, view or earlier access makes the clear mandatory.
+    u64 ticket480=0;
+    if(dst->info.props.is_block && First480::available(dst->image_uid)){
+        const auto& ci=dst->backing->image.image_ci;
+        const auto& state=dst->backing->state;
+        if(!dst->usage.storage && !dst->usage.render_target && !dst->usage.depth_target &&
+           !dst->usage.vo_surface && !dst->scene_proxy && !dst->binding.is_target &&
+           False(dst->flags & VideoCore::ImageFlagBits::GpuModified) &&
+           dst->backing_images.size()==1 && dst->backing->image_view_ids.empty() &&
+           dst->backing->subresource_states.empty() &&
+           state.layout==vk::ImageLayout::eTransferDstOptimal &&
+           state.access_mask==vk::AccessFlagBits2::eTransferWrite &&
+           state.pl_stage==vk::PipelineStageFlagBits2::eAllTransfer &&
+           ci.arrayLayers==1 && ci.samples==vk::SampleCountFlagBits::e1 &&
+           ci.imageType==vk::ImageType::e2D && ci.extent.depth==1 &&
+           ci.format>=vk::Format::eBc1RgbUnormBlock && ci.format<=vk::Format::eBc7SrgbBlock &&
+           First480::full(upload_copies,ci.extent.width,ci.extent.height,ci.mipLevels,
+                          vk::blockSize(ci.format),src->SizeBytes()) &&
+           First480::claim(dst->image_uid))
+            ticket480=dst->image_uid;
+    }
 
     bool needs_flush =
         Transit(dst, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eCopy,
@@ -253,12 +320,30 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
         FlushBarriers();
     }
 
-    scheduler.Record([src_handle = src->Handle(), image = dst->GetImage(),
+    const bool measure = RowUpload::Mode() & 2;
+    if (measure) {
+        RowUpload::Publish();
+        ++RowUpload::counts.attempts;
+    }
+    scheduler.Record([measure, src_handle = src->Handle(), image = dst->GetImage(),
                       regions = scheduler.RecordData(upload_copies)](vk::CommandBuffer cmdbuf) {
+        using Clock = std::chrono::steady_clock;
+        const auto start = measure ? Clock::now() : Clock::time_point{};
         cmdbuf.copyBufferToImage(src_handle, image, vk::ImageLayout::eTransferDstOptimal,
                                  regions.size(), regions.data());
+        if (measure) {
+            const u64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+            RowUpload::Publish();
+            auto& c = RowUpload::counts;
+            ++c.calls;
+            c.time += ns;
+            c.max = std::max(c.max, ns);
+        }
     });
 
+    // If recording already reached the clear, commit loses the race and
+    // leaves the old behavior intact. Never cancel before the copy is queued.
+    if(ticket480)First480::commit(ticket480);
     for (const auto& copy : upload_copies) {
         const auto copy_size = BufferImageCopySize(copy, dst->info.pixel_format);
         AccessBuffer(src, copy.bufferOffset, copy_size, vk::PipelineStageFlagBits2::eCopy,
@@ -269,23 +354,107 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
 }
 
 void Runtime::LimitUploadBatch() {
-    if (!upload_submit_bytes || staging_pool.UploadPressureBytes() <= upload_submit_bytes) return;
-    // Discard only storage whose GPU tick has completed. This existing reclaim
-    // path protects pending uploads, held allocations and CPU readbacks.
-    staging_pool.ReclaimCompletedUploads();
-    const u64 pressure = staging_pool.UploadPressureBytes();
-    if (pressure <= upload_submit_bytes) return;
-    // Keep at most one additional upload batch in flight when the real app
-    // quota has ample headroom. Submit at the same image boundary and retain
-    // all semaphore/fence dependencies without blocking the command producer.
-    // Otherwise retain the original synchronous pressure fallback below.
-    if (pressure <= upload_submit_bytes * 2) {
-        const auto app = BbProcessMemory::Get();
-        if (app.app_info_valid && app.available_commit >= 512_MB) {
-            scheduler.Flush();
+    if (!upload_submit_bytes) return;
+    struct RecentBatch {
+        const Runtime* owner{};
+        u64 tick{}, pressure{}, until{};
+        u32 extra{};
+        unsigned long long deferred{}, sends{}, flush_us{}, reclaim_us{}, checks{}, last_report{};
+    };
+    static thread_local RecentBatch batch;
+    const u64 before_pressure=staging_pool.UploadPressureBytes();
+    if (before_pressure<=upload_submit_bytes) {
+        batch.owner=nullptr;
+        return;
+    }
+    using Clock = std::chrono::steady_clock;
+    const auto start=Clock::now();
+    const auto now=u64(std::chrono::duration_cast<std::chrono::microseconds>(start.time_since_epoch()).count());
+    // The first soft submission leaves staging blocks counted until the GPU
+    // retires them. Do not resubmit each following image against that same
+    // allocation. No lifetime or order change: only this optional flush moves.
+    // 32 MiB is the soft target, but the 16 MiB rings routinely hold
+    // one extra block during normal rendering. A frame submission will
+    // complete these copies. Keep all high-pressure checks intact.
+    if (upload_submit_bytes==32_MB && before_pressure<=48_MB) {
+        const auto app=BbProcessMemory::Get();
+        if (XsUpload402::Join(upload_submit_bytes,before_pressure,app.available_commit,app.app_info_valid)) {
+            if(app.available_commit<768_MB)
+                XsUpload402::joined.fetch_add(1,std::memory_order_relaxed);
+            ++batch.deferred;
+            batch.owner=nullptr;
+            if (now>batch.last_report+1000000) {
+                if (batch.last_report)
+                    std::printf("XsBatch tick=%llu deferred=%llu sent=%llu flush_us=%llu checks=%llu reclaim_us=%llu pressure=%llu soft=%llu\n",
+                        (unsigned long long)BbProcessMemory::TickMilliseconds(),batch.deferred,batch.sends,batch.flush_us,
+                        batch.checks,batch.reclaim_us,(unsigned long long)(before_pressure>>20),(unsigned long long)(upload_submit_bytes>>20));
+                batch.last_report=now;
+                batch.deferred=batch.sends=batch.flush_us=batch.checks=batch.reclaim_us=0;
+            }
             return;
         }
     }
+    if (before_pressure<=2*upload_submit_bytes && batch.owner==this &&
+        batch.tick==scheduler.CurrentTick() && before_pressure==batch.pressure &&
+        now<batch.until && batch.extra<24) {
+        const auto app=BbProcessMemory::Get();
+        if (app.app_info_valid && app.available_commit>=512_MB) {
+            ++batch.extra;
+            ++batch.deferred;
+            return;
+        }
+    }
+    batch.owner=nullptr;
+    // Report from the upload caller, as the frame callback may run on a
+    // different thread. Keep a just-completed ring available for Reserve()
+    // during a burst. TickFrame and pressure reclamation still trim it.
+    XsUpload471::stats.report(BbProcessMemory::TickMilliseconds());
+    if(before_pressure==48_MB && upload_submit_bytes==32_MB &&
+       XsUpload471::enabled() && XsPressure473::enabled()) {
+        const auto app=BbProcessMemory::Get();
+        if(XsPressure473::paceFirst(upload_submit_bytes,before_pressure,
+                                    app.available_commit,app.app_info_valid) &&
+           staging_pool.PaceUpload471(upload_submit_bytes,app.available_commit,app.app_info_valid)) {
+            ++XsUpload471::stats.burst;
+            return;
+        }
+    }
+    staging_pool.ReclaimCompletedUploads();
+    const u64 pressure=staging_pool.UploadPressureBytes();
+    const auto reclaimed=Clock::now();
+    ++batch.checks;
+    batch.reclaim_us+=std::chrono::duration_cast<std::chrono::microseconds>(reclaimed-start).count();
+    if (now>batch.last_report+1000000) {
+        if (batch.last_report)
+            std::printf("XsBatch tick=%llu deferred=%llu sent=%llu flush_us=%llu checks=%llu reclaim_us=%llu pressure=%llu soft=%llu\n",
+                (unsigned long long)BbProcessMemory::TickMilliseconds(),batch.deferred,batch.sends,batch.flush_us,
+                batch.checks,batch.reclaim_us,(unsigned long long)(pressure>>20),(unsigned long long)(upload_submit_bytes>>20));
+        batch.last_report=now;
+        batch.deferred=batch.sends=batch.flush_us=batch.checks=batch.reclaim_us=0;
+    }
+    if (pressure<=upload_submit_bytes) return;
+    if (pressure<=2*upload_submit_bytes) {
+        const auto app=BbProcessMemory::Get();
+        if (app.app_info_valid && app.available_commit>=512_MB) {
+            const auto begin=Clock::now();
+            scheduler.Flush();
+            const auto end=Clock::now();
+            batch.flush_us+=std::chrono::duration_cast<std::chrono::microseconds>(end-begin).count();
+            ++batch.sends;
+            XsUpload402::soft.fetch_add(1,std::memory_order_relaxed);
+            batch.owner=this;
+            batch.tick=scheduler.CurrentTick();
+            batch.pressure=pressure;
+            batch.until=u64(std::chrono::duration_cast<std::chrono::microseconds>(end.time_since_epoch()).count())+2000;
+            batch.extra=0;
+            return;
+        }
+    }
+    if (pressure==48_MB && upload_submit_bytes==32_MB && XsUpload471::enabled()) {
+        const auto app=BbProcessMemory::Get();
+        if(staging_pool.PaceUpload471(upload_submit_bytes,app.available_commit,app.app_info_valid))return;
+    }
+    ++XsUpload471::stats.fallback;
     // Finish only at an image boundary: the detile/upload commands and their
     // host copies must complete before their staging buffers can be destroyed.
     // Use the scheduler's normal submission/completion path before trimming;
@@ -913,6 +1082,7 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
     };
 
     constexpr static vk::AccessFlags2 READ_MASK =
+        vk::AccessFlagBits2::eIndirectCommandRead |
         vk::AccessFlagBits2::eIndexRead | vk::AccessFlagBits2::eVertexAttributeRead |
         vk::AccessFlagBits2::eUniformRead | vk::AccessFlagBits2::eShaderRead |
         vk::AccessFlagBits2::eColorAttachmentRead |
@@ -924,6 +1094,7 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
         vk::AccessFlagBits2::eDepthStencilAttachmentWrite | vk::AccessFlagBits2::eTransferWrite |
         vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eTransformFeedbackWriteEXT;
 
+    if (src_access & WRITE_MASK) VideoCore::NoteMappedWrite(&scheduler,handle,offset,size);
     // bbport: reads are tracked at 4 KiB granularity. Constant data comes from ring allocations
     // at a new offset every draw; rounded, they land in ranges already present and the
     // insert returns early instead of growing the tree until the next barrier flush.

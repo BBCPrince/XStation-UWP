@@ -1,3 +1,8 @@
+#include "sync481.h"
+#include "trace478.h"
+#include "batch402.h"
+#include "submit474.h"
+#include "stage.h"
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -6,12 +11,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <unordered_map>
+#include <atomic>
+#include <chrono>
 #ifndef _WIN32
 #include <dlfcn.h>
 #endif
 #include <functional>
 
 #include "bbport_copy.h"
+#include "retire.h"
+#include "queue277.h"
+#include "bbport_process_memory.h"
+extern "C" char __ImageBase;
 #include "bbport_fault_profile.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "bbport_toggles.h"
@@ -23,6 +34,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "bbport_threads.h"
 
+namespace VideoCore {bool MapDense(const Vulkan::Scheduler*);}
 namespace Vulkan {
 
 std::mutex Scheduler::submit_mutex;
@@ -213,6 +225,56 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
         signal();
         return;
     }
+    // The side queue owns any parallel copies. When both in-order streams
+    // are fully retired, the pool can take the signal now. A copy or fence
+    // still on the recorder always takes the original sequential route.
+    if (Crowd::Mode()=='O') {
+        static thread_local Crowd::Retire::Trail<decltype(deferred_signals_done)> trail;
+        auto& stat=Crowd::Retire::profile;
+        ++stat.num;
+        const auto done=deferred_signals_done->load(std::memory_order_acquire);
+        const auto issued=deferred_signals_issued.load(std::memory_order_relaxed);
+        const auto copied=host_copies_done.load(std::memory_order_acquire);
+        if(copied!=host_copies_issued)++stat.queued;
+        else if(issued!=done)++stat.waiting;
+        else ++stat.empty;
+        if(issued>done && issued-done>stat.peak)stat.peak=(unsigned)(issued-done);
+        if(Crowd::Test(16384) && trail.MayQueue(deferred_signals_done,issued,done,host_copies_issued,copied)){
+            ++stat.issued;
+            deferred_signals_issued.fetch_add(1,std::memory_order_relaxed);
+            BbCopy::AfterCopies([signal=std::move(signal),done=deferred_signals_done] {
+                signal();
+                done->fetch_add(1,std::memory_order_release);
+            });
+            trail.Sent(deferred_signals_done,issued);
+            return;
+        }
+    }
+    if (Crowd::Mode()=='H') {
+        auto& stat=Crowd::Retire::profile;
+        ++stat.num;
+        const auto done=deferred_signals_done->load(std::memory_order_acquire);
+        const auto issued=deferred_signals_issued.load(std::memory_order_relaxed);
+        if (host_copies_done.load(std::memory_order_acquire) != host_copies_issued) {
+            ++stat.queued;
+        } else if (issued!=done) {
+            ++stat.waiting;
+        } else {
+            ++stat.empty;
+            if(Crowd::Test(1024)){
+                ++stat.issued;
+                deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
+                // AfterCopies flushes the batch under its own lock and respects
+                // pending tasks, including an earlier epoch still draining.
+                BbCopy::AfterCopies([signal = std::move(signal), done = deferred_signals_done] {
+                    signal();
+                    done->fetch_add(1, std::memory_order_release);
+                });
+                return;
+            }
+        }
+        if(issued>done && issued-done>stat.peak)stat.peak=(unsigned)(issued-done);
+    }
     BbCopy::FlushBatch();
     deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
     Record([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
@@ -232,6 +294,8 @@ void Scheduler::WaitDeferredSignals() {
     }
     BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
     BbFrameProfile::Scope profile{BbFrameProfile::deferred_wait_ns};
+    Crowd::Retire::Timer track(Crowd::Retire::profile.signals);
+    if(Crowd::Mode()=='H'||Crowd::Mode()=='O') ++Crowd::Retire::profile.stall;
     KickRecording(true);
     while (deferred_signals_done->load(std::memory_order_acquire) < issued) {
         // Helps the copy threads the signals wait for.
@@ -241,6 +305,8 @@ void Scheduler::WaitDeferredSignals() {
 }
 
 void Scheduler::WaitHostCopies() {
+    Crowd::Scoped hostCost(Crowd::host);
+    Crowd::Retire::Timer track(Crowd::Retire::profile.host);
     if (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
         BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
         BbFrameProfile::Scope profile{BbFrameProfile::host_wait_ns};
@@ -293,13 +359,32 @@ void Scheduler::KickRecording(bool force) {
 }
 
 void Scheduler::SyncRecording() {
+    Crowd::Scoped waitCost(Crowd::flush);
     if (!recording_threaded) {
         return;
     }
     KickRecording(true);
+    Route478::Scope sync478(Route478::Recording,queued_chunks.load(std::memory_order_relaxed),150);
     BbStats::WaitTimer timer{BbStats::sync_recording_ns};
     std::unique_lock lk{recorder_mutex};
-    recorder_idle_cv.wait(lk, [this] { return recorder_queue.empty() && !recorder_busy; });
+    // Explicit submit boundaries only. Other calls (resource changes,
+    // teardown, etc.) keep the original non-reentrant wait. Never hold the
+    // recorder lock across a fence query, memory access or guest notification.
+    if(Ready481::flushing==this && Ready481::completion.owner.load(std::memory_order_acquire)==this){
+        while(!recorder_queue.empty() || recorder_busy){
+            if(Ready481::completion.due(this)){
+                lk.unlock();
+                Ready481::completion.visit(this);
+                lk.lock();
+                if(recorder_queue.empty() && !recorder_busy)break;
+            }
+            recorder_idle_cv.wait(lk);
+        }
+        lk.unlock();
+        if(Ready481::completion.due(this))Ready481::completion.visit(this);
+    }else{
+        recorder_idle_cv.wait(lk, [this] { return recorder_queue.empty() && !recorder_busy; });
+    }
 }
 
 void Scheduler::RecorderThread(std::stop_token stoken) {
@@ -358,6 +443,8 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
         // current_cmdbuf only changes after SyncRecording(), which waits for this thread.
         {
             BbFrameProfile::Scope profile{BbFrameProfile::recorder_ns};
+            Crowd::Scoped recordCost(Crowd::vk);
+            Route478::Scope rec478(Route478::Chunk,0,300);
             chunk->Execute(current_cmdbuf);
         }
 #ifdef _WIN32
@@ -369,29 +456,62 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
             std::scoped_lock lk{recorder_mutex};
             free_chunks.push_back(std::move(chunk));
             recorder_busy = false;
-            if (recorder_queue.empty()) {
+            // Wake the cache owner for a pending CPU request at a completed
+            // chunk boundary. With no request, retain the ordinary idle signal.
+            if (recorder_queue.empty() || Ready481::completion.due(this)) {
                 recorder_idle_cv.notify_all();
             }
         }
     }
 }
 
-void Scheduler::Flush(SubmitInfo& info) {
+__attribute__((noinline)) void Scheduler::Flush(SubmitInfo& info) {
+    Ready481::FlushScope ordered481{this};
+    XsSubmit474::Mark mark474{reinterpret_cast<uintptr_t>(__builtin_return_address(0))-reinterpret_cast<uintptr_t>(&__ImageBase),'I'};
     // When flushing, we only send data to the driver; no waiting is necessary.
     SubmitExecution(info);
 }
 
-void Scheduler::Flush() {
+__attribute__((noinline)) void Scheduler::Flush() {
+    Ready481::FlushScope ordered481{this};
+    XsSubmit474::Mark mark474{reinterpret_cast<uintptr_t>(__builtin_return_address(0))-reinterpret_cast<uintptr_t>(&__ImageBase),'F'};
     SubmitInfo info{};
-    Flush(info);
+    SubmitExecution(info);
 }
 
-void Scheduler::Finish() {
+} // namespace Vulkan (audit item 19)
+namespace VideoCore {
+extern std::atomic<bool> bb_gc_objects_high; // texture_cache.cpp: memory objects past the pressure mark
+}
+namespace Vulkan {
+// audit 2026-12-05 (item 19): the frame budget of finished deferred operations. All under pending_ops_mutex
+// except the per-thread "run everything next" flag that Finish() sets.
+namespace {
+using BbClock = std::chrono::steady_clock;
+bool& BbPopAllNext() {
+    static thread_local bool all = false;
+    return all;
+}
+BbClock::time_point bb_pop_window{};
+BbClock::duration bb_pop_spent{};
+BbClock::time_point bb_pop_backlog_since{};
+BbClock::duration bb_pop_longest{};
+BbClock::duration bb_pop_backlog_max{};
+BbClock::time_point bb_pop_report{};
+unsigned bb_pop_longest_ops = 0;
+unsigned bb_pop_stops = 0;
+} // namespace
+static thread_local uintptr_t xs_finish_pc=0;
+__attribute__((noinline)) void Scheduler::Finish() {
+    XsSubmit474::Mark mark474{reinterpret_cast<uintptr_t>(__builtin_return_address(0))-reinterpret_cast<uintptr_t>(&__ImageBase),'D'};
     // When finishing, we need to wait for the submission to have executed on the device.
     const u64 presubmit_tick = CurrentTick();
     SubmitInfo info{};
     SubmitExecution(info);
+    xs_finish_pc=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     Wait(presubmit_tick);
+    xs_finish_pc=0;
+    BbPopAllNext() = true; // audit 2026-12-05 (item 19)
 }
 
 void Scheduler::WaitSubmitted() {
@@ -401,14 +521,31 @@ void Scheduler::WaitSubmitted() {
     }
 }
 
-void Scheduler::Wait(u64 tick) {
+__attribute__((noinline)) void Scheduler::Wait(u64 tick) {
     if (tick >= work_semaphore.CurrentTick()) {
         // Make sure we are not waiting for the current tick without signalling
+        XsSubmit474::Mark mark474{reinterpret_cast<uintptr_t>(__builtin_return_address(0))-reinterpret_cast<uintptr_t>(&__ImageBase),'W'};
         SubmitInfo info{};
-        Flush(info);
+        SubmitExecution(info);
     }
     BbStats::WaitTimer timer{BbStats::tick_wait_ns};
+    if (work_semaphore.IsFree(tick)) return;
+    const auto start=std::chrono::steady_clock::now();
     work_semaphore.Wait(tick);
+    const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now()-start).count();
+    if(elapsed>=13000) {
+        static thread_local u64 next_log=0;
+        const auto now=BbProcessMemory::TickMilliseconds();
+        if(now>=next_log) {
+            next_log=now+80;
+            const auto pc=xs_finish_pc ? xs_finish_pc : reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+            std::printf("XsFence tick=%llu wait=%lld finish=%d rva=%llu ticks_ahead=%llu\n",
+                (unsigned long long)now,(long long)elapsed,int(xs_finish_pc!=0),
+                (unsigned long long)(pc-reinterpret_cast<uintptr_t>(&__ImageBase)),
+                (unsigned long long)(work_semaphore.CurrentTick()-tick));
+        }
+    }
 }
 
 void Scheduler::PopPendingOperations() {
@@ -428,10 +565,56 @@ void Scheduler::PopPendingOperations() {
         }
         work_semaphore.Refresh();
     }
+    // audit 2026-12-05 (item 19): a frame budget instead of everything at once (see audit_pending.py).
+    const auto start = BbClock::now();
+    const bool all = BbPopAllNext() || VideoCore::bb_gc_objects_high.load(std::memory_order_relaxed);
+    BbPopAllNext() = false;
+    if (start - bb_pop_window >= std::chrono::milliseconds(16)) {
+        bb_pop_window = start;
+        bb_pop_spent = {};
+    }
+    const auto backlog = bb_pop_backlog_since == BbClock::time_point{} ? BbClock::duration{} : start - bb_pop_backlog_since;
+    const auto budget = backlog >= std::chrono::milliseconds(2000) ? std::chrono::duration_cast<BbClock::duration>(std::chrono::hours(1))
+                        : backlog >= std::chrono::milliseconds(500) ? std::chrono::duration_cast<BbClock::duration>(std::chrono::milliseconds(8))
+                        : std::chrono::duration_cast<BbClock::duration>(std::chrono::milliseconds(3));
+    unsigned ran = 0;
+    bool stopped = false;
     while (!pending_ops.empty() && work_semaphore.IsFree(pending_ops.front().gpu_tick)) {
+        if (!all && ran && bb_pop_spent + (BbClock::now() - start) >= budget) {
+            stopped = true;
+            break;
+        }
         pending_ops.front().callback();
         pending_ops.pop();
         num_pending_ops.fetch_sub(1, std::memory_order_release);
+        ++ran;
+    }
+    const auto spent = BbClock::now() - start;
+    bb_pop_spent += spent;
+    if (stopped) {
+        if (bb_pop_backlog_since == BbClock::time_point{}) {
+            bb_pop_backlog_since = start;
+        }
+        ++bb_pop_stops;
+        bb_pop_backlog_max = std::max(bb_pop_backlog_max, backlog);
+    } else {
+        bb_pop_backlog_since = {};
+    }
+    if (spent > bb_pop_longest) {
+        bb_pop_longest = spent;
+        bb_pop_longest_ops = ran;
+    }
+    if (start - bb_pop_report >= std::chrono::seconds(5) &&
+        (bb_pop_stops || bb_pop_longest >= std::chrono::milliseconds(20))) {
+        std::printf("Pending GPU operations: longest run %.1f ms (%u ops); %u runs stopped at the frame budget, "
+                    "oldest backlog %.0f ms%s\n",
+                    std::chrono::duration<double, std::milli>(bb_pop_longest).count(), bb_pop_longest_ops, bb_pop_stops,
+                    std::chrono::duration<double, std::milli>(bb_pop_backlog_max).count(), all ? " (now all at once)" : "");
+        bb_pop_report = start;
+        bb_pop_longest = {};
+        bb_pop_longest_ops = 0;
+        bb_pop_stops = 0;
+        bb_pop_backlog_max = {};
     }
 }
 
@@ -457,8 +640,17 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 }
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
+    const auto begin474=XsSubmit474::ns();
+    const auto site474=XsSubmit474::current;
+    XsUpload402::Timed scope402{XsUpload402::submit_us};
+    XsUpload402::submissions.fetch_add(1,std::memory_order_relaxed);
     BbFrameProfile::Scope profile{BbFrameProfile::submit_ns};
     std::scoped_lock lk{submit_mutex};
+    const auto lock474=XsSubmit474::ns();
+    // In deferred allocation mode the heap owner must finish retiring
+    // the current submit's pools BEFORE the semaphore tick advances.
+    if(Crowd::Deferred()) SyncRecording();
+    const auto first474=XsSubmit474::ns()-lock474;
     const u64 signal_value = work_semaphore.NextTick();
 
 #if TRACY_GPU_ENABLED
@@ -478,9 +670,21 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         // Until the next submission's first timestamp: mostly the GPU waiting for it.
         profiler->Mark(0x5B317ull, [] { return std::string{"(between submissions: GPU idle)"}; });
     }
+    const auto sync474=XsSubmit474::ns();
     SyncRecording();
+    const auto copy474=XsSubmit474::ns();
     // Guest memory copies into staging read by this submission (copy threads).
     WaitHostCopies();
+    const auto copied474=XsSubmit474::ns();
+    if (VideoCore::MapDense(this)) {
+#ifdef MemoryBarrier
+#undef MemoryBarrier
+#endif
+        const vk::MemoryBarrier visible{.srcAccessMask=vk::AccessFlagBits::eMemoryWrite,
+                                         .dstAccessMask=vk::AccessFlagBits::eHostRead};
+        current_cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+            vk::PipelineStageFlagBits::eHost,{},visible,{},{});
+    }
     Check<"end GPU command buffer">(current_cmdbuf.end());
 
     const vk::Semaphore timeline = work_semaphore.Handle();
@@ -510,7 +714,12 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     };
 
     ImGui::Core::TextureManager::Submit();
-    auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+    const auto queue474=XsSubmit474::ns();
+    auto submit_result = [&] {
+        XsUpload402::Timed inside402{XsUpload402::queue_us};
+        return instance.GetGraphicsQueue().submit(submit_info, info.fence);
+    }();
+    const auto tail474=XsSubmit474::ns();
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
 
     work_semaphore.Refresh();
@@ -518,6 +727,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
 
     // Apply pending operations
     PopPendingOperations();
+    const auto end474=XsSubmit474::ns();
+    XsSubmit474::events.push({site474,lock474-begin474,first474+copy474-sync474,
+        copied474-copy474,tail474-queue474,end474-tail474,end474-begin474});
 }
 
 void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {

@@ -6,6 +6,21 @@
 #include <barrier>
 #include <thread>
 #include <vector>
+namespace Common {
+// audit 2026-12-05: the page tracker's lock is held across VirtualProtect (a system call that can be descheduled);
+// a pure spin made every other thread burn its core meanwhile. Same 1-byte lock, yielding after 64 spins.
+// (In Common: RangeLockGuard finds LockRange by argument-dependent lookup.)
+struct AuditYieldLock {
+    std::atomic_flag flag = ATOMIC_FLAG_INIT;
+    void lock() noexcept {
+        for (unsigned n = 0; flag.test_and_set(std::memory_order_acquire); ++n) {
+            if (n < 64) __builtin_ia32_pause(); else std::this_thread::yield();
+        }
+    }
+    bool try_lock() noexcept { return !flag.test_and_set(std::memory_order_acquire); }
+    void unlock() noexcept { flag.clear(std::memory_order_release); }
+};
+} // namespace Common
 #include "bbport_toggles.h"
 #include "common/assert.h"
 #include "common/debug.h"
@@ -301,7 +316,7 @@ struct PageManager::Impl {
 #ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
     using LockType = Common::AdaptiveMutex;
 #else
-    using LockType = Common::SpinLock;
+    using LockType = Common::AuditYieldLock; // audit 2026-12-05
 #endif
     std::array<LockType, NUM_ADDRESS_LOCKS> locks{};
 };

@@ -1,3 +1,16 @@
+#include "bb_cache_id.h" // audit 2026-12-05
+// XStation 2026-11-16 (user: "full recipe"): on a first start, the pipeline cache is rebuilt from a recipe
+// (XStation tools/make_cache_recipe.py: the pipeline keys and shader settings a played cache held, no shader
+// code) and the game's own shader code, before the warm-up. The warm-up then builds every recorded pipeline,
+// as on any later start. Each shader is translated again exactly as TLOU's replay test does (saved descriptors,
+// fetch data and settings; proven byte for byte there): only a shader whose SPIR-V comes out is written.
+//
+// BB_SHADER_RECIPE=<file> (XStation sets it when the package has Engines\<title>\pipelines.recipe); "0": off.
+// BB_APP0_DIR: the game folder (uwp_runtime_entry.c). Runs only when the cache has no profile yet.
+//
+// Recipe file: "BBRCP1\0\0", u32 body length, zlib(body). Body: u32 sources, per source u16 length + text
+// ("dcx <path in the game folder>" or "raw <path>"); u32 files, per file u16 name length, name (as in the cache
+// folder: <perm hash>.meta, g_/c_<hash>.key), u32 size, bytes.
 
 namespace {
 
@@ -41,6 +54,7 @@ bool RecipeParse(const std::vector<u8>& raw, std::vector<std::string>& sources, 
     }
     u32 body_size;
     std::memcpy(&body_size, raw.data() + 8, 4);
+    if (!body_size || body_size>96*1024*1024) return false;
     std::vector<u8> body(body_size);
     mz_ulong out = body_size;
     if (mz_uncompress(body.data(), &out, raw.data() + 12, mz_ulong(raw.size() - 12)) != MZ_OK || out != body_size) {
@@ -70,6 +84,7 @@ bool RecipeParse(const std::vector<u8>& raw, std::vector<std::string>& sources, 
     if (!take(&count, 4)) {
         return false;
     }
+    if (count > 32768) return false;
     files.reserve(count);
     for (u32 i = 0; i < count; ++i) {
         u16 len{};
@@ -110,7 +125,8 @@ struct RecipeProgram {
 /// code length and stage in its third word, the program hash after it; the code ends with s_endpgm).
 std::unordered_map<u64, RecipeProgram> RecipeCode(const std::filesystem::path& app0,
                                                      const std::vector<std::string>& sources,
-                                                     const std::unordered_set<u64>& wanted) {
+                                                     const std::unordered_set<u64>& wanted,
+                                                     std::unordered_map<u64,RecipeProgram>& copies) {
     std::unordered_map<u64, RecipeProgram> code;
     for (const auto& source : sources) {
         const auto space = source.find(' ');
@@ -153,7 +169,10 @@ std::unordered_map<u64, RecipeProgram> RecipeCode(const std::filesystem::path& a
             std::memcpy(&bits, data.data() + pos + 8, 4);
             std::memcpy(&hash, data.data() + pos + 16, 8);
             const u32 length = bits >> 8;
-            if (!wanted.contains(hash) || code.contains(hash) || length % 4 || length > pos) {
+            // A geometry program and its copy program have the same hash.
+            // OrbShdr bits 2..5 encode the program type. Type 6 is the copy shader.
+            auto& pool = ((bits >> 2) & 15u) == 6u ? copies : code;
+            if (!wanted.contains(hash) || pool.contains(hash) || length % 4 || length > pos) {
                 continue;
             }
             const size_t low = pos > 0x8000 ? pos - 0x8000 : 0;
@@ -173,7 +192,7 @@ std::unordered_map<u64, RecipeProgram> RecipeCode(const std::filesystem::path& a
             const size_t stop = std::min(data.size(), pos + 32 + RecipeTail());
             program.words.assign((stop - start + 3) / 4 + 64, 0);
             std::memcpy(program.words.data(), data.data() + start, stop - start);
-            code.emplace(hash, std::move(program));
+            pool.emplace(hash, std::move(program));
         }
     }
     return code;
@@ -212,7 +231,7 @@ void RecipeFetchTable(const Shader::StageSpecialization& spec, std::array<u32, 1
 /// One translation, kept apart from callers: sigsetjmp must not cross objects with destructors.
 void RecipeTranslate(const Shader::Info& saved, const Shader::StageSpecialization& spec, std::span<const u32> code,
                      std::array<u32, 16>& user_data, const Shader::Profile& profile, Shader::Pools& pools,
-                     std::vector<u32>& spv, const char*& why) {
+                     std::vector<u32>& spv, const char*& why, std::vector<u8>& walker) {
     try {
         // The recorded settings' buffer strides into the descriptors (2026-11-16): a later draw of the program can
         // have refreshed the saved flat buffer, and a vertex shader's stride is in its code (116 of 1,477 TLOU
@@ -242,6 +261,8 @@ void RecipeTranslate(const Shader::Info& saved, const Shader::StageSpecializatio
             why = "other resources";
             return;
         }
+        const auto* p = reinterpret_cast<const u8*>(info.srt_info.walker_func);
+        if (p && info.srt_info.walker_func_size) walker.assign(p,p+info.srt_info.walker_func_size);
         // Only a translation whose settings are the recorded ones is kept: a draw finds it by these settings.
         if (!(Shader::StageSpecialization(info, spec.runtime_info, profile, spec.start) == spec)) {
             spv.clear();
@@ -258,17 +279,12 @@ struct RecipeResult {
     std::vector<std::string> failures; ///< "<meta> <why>"
 };
 
-/// Rebuilds the cache files of `recipe` into `dir` (translated with `profile`). Returns what it wrote.
-RecipeResult RecipeExpand(const std::filesystem::path& recipe_path, const std::filesystem::path& app0,
-                          const std::filesystem::path& dir, const Shader::Profile& profile, u32 threads) {
+#include "merge470.inc"
+RecipeResult RecipeExpandFiles(const std::vector<std::string>& sources, const std::vector<RecipeFile>& files,
+                          const std::filesystem::path& app0, const std::filesystem::path& dir,
+                          const Shader::Profile& profile, u32 threads) {
     RecipeResult result;
-    std::vector<std::string> sources;
-    std::vector<RecipeFile> files;
-    if (!RecipeParse(RecipeReadFile(recipe_path), sources, files)) {
-        std::printf("Shader recipe: %s is not a cache recipe\n", recipe_path.string().c_str());
-        std::fflush(stdout);
-        return result;
-    }
+    DecodeScope470 scope;
     std::error_code ignored;
     std::filesystem::create_directories(dir, ignored);
     // The programs the recipe's shaders need.
@@ -289,10 +305,13 @@ RecipeResult RecipeExpand(const std::filesystem::path& recipe_path, const std::f
             size_t perm_idx{};
             if (LoadShaderMeta(ar, saved, fetch, spec, perm_idx)) {
                 wanted.insert(saved.pgm_hash);
+                if (saved.hw_stage == HwStage::Geometry)
+                    wanted.insert(spec.runtime_info.hw.gs.vs_copy_hash);
             }
         }
     }
-    const auto code = RecipeCode(app0, sources, wanted);
+    std::unordered_map<u64,RecipeProgram> copy_programs;
+    const auto code = wanted.empty() ? std::unordered_map<u64,RecipeProgram>{} : RecipeCode(app0, sources, wanted, copy_programs);
     std::atomic<size_t> next{0};
     std::atomic<u64> written{0}, failed{0}, no_code{0}, unreadable{0};
     std::mutex failures_mutex;
@@ -302,8 +321,9 @@ RecipeResult RecipeExpand(const std::filesystem::path& recipe_path, const std::f
     };
     const auto worker = [&] {
         Common::SetCurrentThreadName("bbport:ShaderRecipe");
+        DecodeScope470 scope;
         g_shader_prebuild_test = true;
-        static thread_local Shader::Pools pools;
+        Shader::Pools pools;
         while (true) {
             const size_t n = next.fetch_add(1, std::memory_order_relaxed);
             if (n >= metas.size()) {
@@ -320,6 +340,19 @@ RecipeResult RecipeExpand(const std::filesystem::path& recipe_path, const std::f
                 unreadable.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
+
+
+            if (saved.hw_stage == HwStage::Geometry) {
+                auto& gs = spec.runtime_info.hw.gs;
+                const auto copy = std::as_const(copy_programs).find(gs.vs_copy_hash);
+                if (copy == copy_programs.cend() || copy->second.code_words != gs.vs_copy.size() ||
+                    copy->second.code_words < 2 || copy->second.words[0] != 0xBEEB03FF || !gs.output_vertices) {
+                    no_code.fetch_add(1,std::memory_order_relaxed);
+                    fail(file.name, "missing geometry copy program");
+                    continue;
+                }
+                gs.vs_copy = std::span<const u32>{copy->second.words.data(),copy->second.code_words};
+            }
             const auto it = code.find(saved.pgm_hash);
             if (it == code.end()) {
                 no_code.fetch_add(1, std::memory_order_relaxed);
@@ -332,6 +365,7 @@ RecipeResult RecipeExpand(const std::filesystem::path& recipe_path, const std::f
             std::vector<u32> table;
             RecipeFetchTable(spec, user_data, table);
             std::vector<u32> spv;
+            std::vector<u8> walker;
             const char* why = "translation failed";
             bool faulted = false;
             sigjmp_buf recover;
@@ -342,7 +376,7 @@ RecipeResult RecipeExpand(const std::filesystem::path& recipe_path, const std::f
             } else {
                 runtime_fault_recover = &recover;
                 RecipeTranslate(saved, spec, std::span<const u32>{it->second.words.data(), it->second.code_words},
-                                user_data, profile, pools, spv, why);
+                                user_data, profile, pools, spv, why, walker);
                 runtime_fault_recover = nullptr;
             }
             g_shader_fake_flat = nullptr;
@@ -352,10 +386,21 @@ RecipeResult RecipeExpand(const std::filesystem::path& recipe_path, const std::f
                 fail(file.name, faulted ? "faulted" : why);
                 continue;
             }
+            // Use only the walker just generated by this runtime from the local game.
+            auto rebuilt = file.data;
+            const auto* cursor = ar.CurrPtr();
+            const auto end = size_t(cursor-ar.TakeOff().data());
+            if (end < sizeof(Shader::PersistentSrtInfo) || end > rebuilt.size() || saved.srt_info.walker_func_size) {
+                ++unreadable;continue;
+            }
+            const size_t off=end-sizeof(Shader::PersistentSrtInfo);
+            const u64 bytes=walker.size();
+            std::memcpy(rebuilt.data()+off+8,&bytes,8);
+            rebuilt.insert(rebuilt.begin()+end,walker.begin(),walker.end());
             // The SPIR-V first: a meta without its binary would be loaded and then miss it.
             if (RecipeWriteFile(dir / fmt::format("{:#018x}_{}.spv", saved.pgm_hash, perm_idx), spv.data(),
                                 spv.size() * 4) &&
-                RecipeWriteFile(dir / file.name, file.data.data(), file.data.size())) {
+                RecipeWriteFile(dir / file.name, rebuilt.data(), rebuilt.size())) {
                 written.fetch_add(1, std::memory_order_relaxed);
             }
         }
@@ -368,6 +413,22 @@ RecipeResult RecipeExpand(const std::filesystem::path& recipe_path, const std::f
         }
     }
     for (const auto& file : files) {
+        if (file.name.ends_with(".key")) {
+
+            // Check the serialized stage hashes before registering any key.
+            const size_t stages = file.name.starts_with("g_") ? MaxShaderStages : 1;
+            if (file.data.size() < 8 + stages*sizeof(u64)) continue;
+            bool ready = true;
+            for(size_t s=0;s<stages;++s) {
+                u64 hash;
+                std::memcpy(&hash,file.data.data()+8+s*sizeof(hash),sizeof(hash));
+                if(hash && (!std::filesystem::exists(dir / fmt::format("{:#018x}.meta",hash)))) {
+                    ready=false;
+                    break;
+                }
+            }
+            if (!ready) continue;
+        }
         if (file.name.ends_with(".key") && RecipeWriteFile(dir / file.name, file.data.data(), file.data.size())) {
             ++result.keys;
         }
@@ -381,52 +442,7 @@ RecipeResult RecipeExpand(const std::filesystem::path& recipe_path, const std::f
 
 } // namespace
 
-/// Cold start with a recipe: the cache folder gets the recipe's shaders and pipelines, and this machine's
-/// profile and driver id, so the warm-up that follows loads them all.
-static void RecipeColdStart(const Instance& instance, const Shader::Profile& profile) {
-    if (!EmulatorSettings.IsPipelineCacheEnabled() || EmulatorSettings.IsPipelineCacheArchived()) {
-        return;
-    }
-    const char* recipe = std::getenv("BB_SHADER_RECIPE");
-    const char* app0 = std::getenv("BB_APP0_DIR");
-    if (!recipe || !*recipe || (recipe[0] == '0' && recipe[1] == 0) || !app0 || !*app0) {
-        return;
-    }
-    using namespace Common::FS;
-    auto dir = GetUserPath(PathType::CacheDir) / std::string{Common::ElfInfo::Instance().GameSerial()};
-    if (const char* name = std::getenv("BB_PIPELINE_CACHE_NAMESPACE"); name && *name) {
-        const std::string scope{name};
-        const bool valid = scope.size() <= 64 && std::ranges::all_of(scope, [](unsigned char c) {
-            return std::isalnum(c) || c == '-' || c == '_';
-        });
-        if (valid) {
-            dir /= scope;
-        }
-    }
-    if (std::filesystem::exists(dir / "profile.bin")) {
-        return; // not a first start: the cache is this machine's own
-    }
-    const auto start = std::chrono::steady_clock::now();
-    u32 threads = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
-    if (const char* env = std::getenv("BB_SHADER_RECIPE_THREADS"); env && *env) {
-        threads = std::max<u32>(u32(std::strtoul(env, nullptr, 10)), 1u);
-    }
-    std::printf("Shader recipe: first start, rebuilding the pipeline cache from %s\n", recipe);
-    std::fflush(stdout);
-    const auto r = RecipeExpand(recipe, app0, dir, profile, threads);
-    if (r.written) {
-        RecipeWriteFile(dir / "profile.bin", &profile, sizeof(profile));
-        const auto uuid = instance.GetPipelineCacheUUID();
-        RecipeWriteFile(dir / "driver_uuid.bin", uuid.data(), uuid.size());
-    }
-    std::printf("Shader recipe: %llu shaders and %llu pipeline keys in %.1f s on %u threads; %llu failed, %llu not "
-                "in the game files, %llu unreadable\n",
-                static_cast<unsigned long long>(r.written), static_cast<unsigned long long>(r.keys),
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), threads,
-                static_cast<unsigned long long>(r.failed), static_cast<unsigned long long>(r.no_code),
-                static_cast<unsigned long long>(r.unreadable));
-    std::fflush(stdout);
-}
+#include "upgrade470.inc"
 
 extern "C" void bb_longjmp(void* buffer, int value);
 /// PC test: no runtime is running, so a fault while translating is sent back to its recovery point here, as the
@@ -459,7 +475,10 @@ extern "C" __declspec(dllexport) void bbgpu_recipe_cache_test(const char* recipe
     std::memcpy(&profile, data.data(), sizeof(profile));
     AddVectoredExceptionHandler(1, RecipeTestFault);
     const auto start = std::chrono::steady_clock::now();
-    const auto r = RecipeExpand(recipe, app0, out_dir, profile, std::max(std::thread::hardware_concurrency(), 1u));
+    std::vector<std::string> sources;
+    std::vector<RecipeFile> files;
+    if (!RecipeParse(RecipeReadFile(recipe),sources,files)) std::_Exit(3);
+    const auto r = RecipeExpandFiles(sources,files,app0,out_dir,profile,4);
     std::printf("Shader recipe test: %llu shaders, %llu keys in %.1f s; %llu failed, %llu not in the game files, "
                 "%llu unreadable\n",
                 static_cast<unsigned long long>(r.written), static_cast<unsigned long long>(r.keys),

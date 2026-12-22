@@ -68,6 +68,7 @@
 #include "cxx_imports.h"
 #include "dashboard.h"
 #include "usb_files.h"
+#include "crash_report.h"
 #include "tlou_assets.h"
 #include "game_prepare.h"
 #include <map>
@@ -112,6 +113,7 @@ void WriteStats() {
 void Log(const std::string& value);
 void ReturnToDashboard() {
     WriteStats();
+    CrashReport::End("clean");
     Log("usb_fallback_opens="+std::to_string(XStationUsbFilesFallbacks()));
     auto op=winrt::Windows::ApplicationModel::Core::CoreApplication::RequestRestartAsync(L"");
     op.Completed([](auto const& o,auto){
@@ -263,18 +265,20 @@ void InitializeRuntime() {
     check_bool(SetEnvironmentVariableW(L"BB_FPS_LIMIT",to_hstring(frameLimitText).c_str()));
     check_bool(SetEnvironmentVariableW(L"BB_VBLANK_HZ",L"60"));
     Log("frame_limit="+frameLimitText+"; guest_vblank_hz=60");
-    // XStation (2026-11-09): "60 FPS (FSR)" on the game page writes frame-gen.txt = 1 (The Last of Us only): FSR 3.1
-    // frame generation with the engine's TLOU camera hookup. The engine keeps the game itself at 30.
+    // Frame generation presents two images for each 30 FPS game frame.
     {
         std::ifstream frameGenFile(localPath+L"\\frame-gen.txt");
         int frameGen=0;
         frameGenFile>>frameGen;
         if (frameGen==1) {
-            if (_putenv_s("BB_FRAME_GEN","fsr3")!=0 || _putenv_s("BB_FG_CAMERA","tlou")!=0) {
+            // 2026-12-01: Bloodborne's engine has its own frame generation (BB_FRAME_GEN only); the TLOU camera
+            // hookup is for The Last of Us.
+            const bool tlouCamera=GameEngineId(titleId)==L"CUSA00552";
+            if (_putenv_s("BB_FRAME_GEN","fsr3")!=0 || (tlouCamera && _putenv_s("BB_FG_CAMERA","tlou")!=0)) {
                 loadError=ERROR_INVALID_DATA; phase=3; return;
             }
             check_bool(SetEnvironmentVariableW(L"BB_FRAME_GEN",L"fsr3"));
-            check_bool(SetEnvironmentVariableW(L"BB_FG_CAMERA",L"tlou"));
+            if (tlouCamera) check_bool(SetEnvironmentVariableW(L"BB_FG_CAMERA",L"tlou"));
         }
         Log(std::string("frame_generation=")+(frameGen==1?"fsr3":"off"));
     }
@@ -284,15 +288,15 @@ void InitializeRuntime() {
         std::ifstream upscaleFile(localPath+L"\\fsr-upscale.txt");
         int upscale=-1;
         upscaleFile>>upscale;
+        if (bbEngine) {
+            std::ifstream scene(localPath+L"\\scene-resolution.txt");
+            std::string mode;
+            if (scene >> mode && mode == "720p") upscale=0;
+        }
         if (upscale==0 || upscale==1) {
             const char* value=upscale==1 ? "fsr3" : "off";
             if (_putenv_s("BB_UPSCALER",value)!=0) { loadError=ERROR_INVALID_DATA; phase=3; return; }
             check_bool(SetEnvironmentVariableW(L"BB_UPSCALER",upscale==1 ? L"fsr3" : L"off"));
-        }
-        // 2026-11-10: Bloodborne's game patch draws 960x540 whatever the scene setting; other settings add a white streak. Keep 540p.
-        if (bbEngine && (upscale==0 || upscale==1)) {
-            std::ofstream scene(localPath+L"\\scene-resolution.txt",std::ios::trunc);
-            scene<<"540p";
         }
         Log(std::string("fsr_upscale=")+(upscale==1?"fsr3":upscale==0?"off":"ini"));
     }
@@ -532,8 +536,10 @@ std::atomic<bool> keepCrashedProcess{false};
 // process ends now rather than waiting on the system's crash handling with its memory still held.
 LONG CALLBACK EndOnFatal(PEXCEPTION_POINTERS info) {
     const DWORD code=info->ExceptionRecord->ExceptionCode;
-    if((code==0xC0000374||code==0xC0000409||code==0xC0000602)&&!keepCrashedProcess.load())
+    if((code==0xC0000374||code==0xC0000409||code==0xC0000602)&&!keepCrashedProcess.load()){
+        CrashReport::Record(info);
         TerminateProcess(GetCurrentProcess(),code);
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -621,6 +627,38 @@ struct App : ApplicationT<App> {
     UINT lastPresentCount{};
     double presentFps{};
     bool presentFpsValid{};
+    // XStation 2026-12-05: present-stats.txt in the title folder logs which TV refresh each
+    // present reached (DXGI frame statistics, sampled about every half millisecond) to present-stats.csv.
+    static inline std::atomic<unsigned> presentStatsGeneration{0};
+    static void StartPresentStats(com_ptr<IDXGISwapChain> chain) {
+        const unsigned generation=++presentStatsGeneration;
+        if (!chain || localPath.empty() ||
+            GetFileAttributesW((localPath+L"\\present-stats.txt").c_str())==INVALID_FILE_ATTRIBUTES) return;
+        std::thread([chain,generation] {
+            std::ofstream out(localPath+L"\\present-stats.csv",std::ios::trunc);
+            out<<"qpc_us,present_count,present_refresh,sync_refresh,sync_qpc_us\n";
+            LARGE_INTEGER frequency{};QueryPerformanceFrequency(&frequency);
+            const auto us=[&](LONGLONG t){return static_cast<long long>(t*1000000/frequency.QuadPart);};
+            UINT last=0;unsigned lines=0;HRESULT lastError=S_OK;
+            HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,0x00000002 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/,TIMER_ALL_ACCESS);
+            out<<"timer,"<<(timer ? "high_resolution" : "sleep")<<"\n";
+            while (presentStatsGeneration.load()==generation && lines<400000) {
+                DXGI_FRAME_STATISTICS stats{};
+                const HRESULT hr=chain->GetFrameStatistics(&stats);
+                if (SUCCEEDED(hr) && stats.PresentCount!=last) {
+                    last=stats.PresentCount;LARGE_INTEGER now{};QueryPerformanceCounter(&now);
+                    out<<us(now.QuadPart)<<','<<stats.PresentCount<<','<<stats.PresentRefreshCount<<','<<stats.SyncRefreshCount<<','<<us(stats.SyncQPCTime.QuadPart)<<'\n';
+                    if (++lines%600==0) out.flush();
+                } else if (FAILED(hr) && hr!=lastError) {
+                    lastError=hr;out<<"error,0x"<<std::hex<<static_cast<unsigned>(hr)<<std::dec<<"\n";out.flush();
+                }
+                if (timer) { LARGE_INTEGER due{};due.QuadPart=-5000; /* 0.5 ms */
+                    if (SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)) WaitForSingleObject(timer,INFINITE); else Sleep(1); }
+                else Sleep(1);
+            }
+            if (timer) CloseHandle(timer);
+        }).detach();
+    }
     uint64_t uniqueTick194{},uniqueTotal194{},reusedTotal194{};
     double uniqueFps194{};
     bool uniqueValid194{};
@@ -753,6 +791,7 @@ struct App : ApplicationT<App> {
                 check_hresult(self->gamePanel.as<ISwapChainPanelNative>()->SetSwapChain(chain.get()));
                 self->monitoredSwapchain=chain;
                 self->presentTick=0; self->presentFpsValid=false;
+                StartPresentStats(chain);
 
                 Log(chain ? "uwp_swapchain_attached=true" : "uwp_swapchain_detached=true");
 
@@ -901,6 +940,7 @@ struct App : ApplicationT<App> {
 
         }
 
+#ifndef XSTATION_PUBLIC
         const auto now=GetTickCount64();
         if (now>=nextTestInputPoll) {
             nextTestInputPoll=now+100;
@@ -939,6 +979,7 @@ struct App : ApplicationT<App> {
             next.l2=std::max(next.l2,testInput.axes[4]);
             next.r2=std::max(next.r2,testInput.axes[5]);
         }
+#endif
         std::scoped_lock lock(inputMutex); pad=next;
 
     }
@@ -970,6 +1011,26 @@ struct App : ApplicationT<App> {
 
                 if (!play) { loadError=ERROR_PROC_NOT_FOUND; phase=3; return; }
 
+                // During UWP activation the early limit can still be the 128 MiB
+                // background quota. Recheck on the game worker, never the UI thread.
+                if (bbEngine && !cpuOnly) {
+                    auto limitMiB = Windows::System::MemoryManager::AppMemoryUsageLimit() >> 20;
+                    const auto initialMiB = limitMiB;
+                    for (unsigned retry=0; limitMiB < 2048 && retry<100; ++retry) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        limitMiB = Windows::System::MemoryManager::AppMemoryUsageLimit() >> 20;
+                    }
+                    Log("bb_game_limit_MiB="+std::to_string(limitMiB)+"; entry_MiB="+std::to_string(initialMiB));
+                    if (limitMiB < 2048) {
+                        Log("Bloodborne launch stopped because the foreground memory grant was unavailable");
+                        loadError=ERROR_NOT_ENOUGH_MEMORY; phase=3; return;
+                    }
+                    const auto text=std::to_string(limitMiB);
+                    if (_putenv_s("BB_APP_LIMIT_MB",text.c_str())!=0) {
+                        loadError=ERROR_INVALID_DATA; phase=3; return;
+                    }
+                    check_bool(SetEnvironmentVariableW(L"BB_APP_LIMIT_MB",to_hstring(text).c_str()));
+                }
                 phase=4; Log("game_entry_called=true; cpu_only="+std::to_string(cpuOnly));
 
                 loadTrace194=CreateFile2((localPath+L"\\native-crash194.log").c_str(),GENERIC_WRITE,FILE_SHARE_READ,CREATE_ALWAYS,nullptr);
@@ -1132,6 +1193,12 @@ struct App : ApplicationT<App> {
 
         memoryLog.open(localPath+L"\\app-memory.csv",std::ios::trunc); memoryLog<<"tick_ms,app_usage_bytes,app_limit_bytes,phase,private_commit_bytes,shared_commit_bytes,peak_private_commit_bytes,presentation_fps,presentation_fps_valid,unique_game_fps,unique_game_fps_valid,unique_frames_total,unique_sample_tick_ms,reused_presents_total\n";
 
+        // XStation (2026-12-22): closed from the console's own menu, the app goes to the background first: no crash.
+        EnteredBackground([](auto const&,auto const&){ CrashReport::Front(false); });
+        LeavingBackground([](auto const&,auto const&){ CrashReport::Front(true); });
+        Suspending([](auto const&,auto const&){ CrashReport::Front(false); });
+        Resuming([](auto const&,auto const&){ CrashReport::Front(true); });
+
         timer=DispatcherTimer(); timer.Interval(std::chrono::milliseconds(50));
 
         timer.Tick([this](const auto&,const auto&){ Tick(); }); timer.Start();
@@ -1201,6 +1268,13 @@ struct App : ApplicationT<App> {
 
     void Tick() {
         UpdateLoadingArt();
+        // XStation (2026-12-22): how this session ends, for the crash question at the next launch.
+        if(phase.load()==2) CrashReport::End("clean");
+        else if(phase.load()==3){
+            const DWORD error=loadError.load();
+            if(error==ERROR_NOT_ENOUGH_MEMORY||error==ERROR_OUTOFMEMORY) CrashReport::End("memory");
+            else CrashReport::End("stopped",nativeResult.load(),error);
+        }
         {
             static ULONGLONG heldSince=0,lastStats=0;
             const ULONGLONG tick=GetTickCount64();
@@ -1219,6 +1293,7 @@ struct App : ApplicationT<App> {
                 endHandlerAdded=true;
                 const auto add=reinterpret_cast<PVOID(WINAPI*)(ULONG,PVECTORED_EXCEPTION_HANDLER)>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"AddVectoredExceptionHandler"));
                 if(add) add(0,EndOnFatal);
+                CrashReport::Watch();
 #ifndef XSTATION_PUBLIC
                 std::ifstream keep(localPath+L"\\dev-keep-crashed.txt");
                 keepCrashedProcess=keep.is_open();
@@ -1247,6 +1322,7 @@ struct App : ApplicationT<App> {
                 Log("uwp194_memory_guard="+std::to_string(guard>>20)+"MiB=true");memoryLog.flush();
                 // XStation (2026-11-13): the dashboard shows this reason at the next launch.
                 { std::ofstream why(localPath+L"\\last-exit-reason.txt",std::ios::trunc); why<<"memory_guard "<<(used>>20)<<' '<<(limit>>20)<<'\n'; }
+                CrashReport::End("memory");
                 Application::Current().Exit();return;
             }
         }
@@ -1343,6 +1419,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         // XStation (2026-11-13): the dashboard reads these at the next launch to say why the game closed.
         DeleteFileW((localPath+L"\\last-exit-reason.txt").c_str());
         { std::wofstream last(root+L"\\last-game.txt",std::ios::trunc); last<<titleId; }
+        CrashReport::Begin(localPath);
         CreateDirectoryW((localPath+L"\\tlou-bb194-user").c_str(),nullptr);
         CloseEarlierProcesses(root);
         // 2026-11-17 (other regions): a game prepared with another title's engine (its image matched) runs with it;
@@ -1352,6 +1429,10 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         enginePath=L"Engines\\"+engineId;
         if(engineId!=titleId) Log("engine_alias="+to_string(engineId));
         bbEngine=GetFileAttributesW((installed+L"\\"+enginePath+L"\\bb-uwp-runtime.dll").c_str())!=INVALID_FILE_ATTRIBUTES;
+        if (bbEngine) {
+            const auto scenePatch=installed+L"\\"+enginePath+L"\\patches-720p.bin";
+            check_bool(SetEnvironmentVariableW(L"BB_XS_PATCH_720",scenePatch.c_str()));
+        }
         const std::wstring bootName=BootFolderName();
         gameFolder=installed+L"\\Games\\"+titleId;
         // XStation (2026-11-09): a mounted game (mounts.txt, written by the dashboard) runs from its USB folder.
@@ -1446,3 +1527,18 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
 // XStation (2026-11-07): the running game's folder (Titles\<id>), where native_cache_bridge.cpp reads
 // native-compiled-cache-mode.txt and keeps its cache, so each game has its own switch and cache.
 std::wstring XStationTitleFolder() { return localPath; }
+
+// XStation 2026-12-05: pad rumble for the engines (scePadSetVibration). The
+// engine finds this export in XStation.exe by name, like the native cache's; the host table is unchanged.
+extern "C" __declspec(dllexport) void __cdecl xstation_pad_vibrate(uint8_t heavy, uint8_t light) noexcept {
+    static std::atomic<uint32_t> last{0xffffffffu};
+    const uint32_t value=(static_cast<uint32_t>(heavy)<<8)|light;
+    if (last.exchange(value)==value) return;
+    try {
+        const auto pads=winrt::Windows::Gaming::Input::Gamepad::Gamepads();
+        if (!pads.Size()) { last.store(0xffffffffu); return; }
+        winrt::Windows::Gaming::Input::GamepadVibration vibration{};
+        vibration.LeftMotor=heavy/255.0; vibration.RightMotor=light/255.0;
+        pads.GetAt(0).Vibration(vibration);
+    } catch (...) { last.store(0xffffffffu); }
+}

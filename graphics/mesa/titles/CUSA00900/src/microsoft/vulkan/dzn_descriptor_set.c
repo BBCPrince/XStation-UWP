@@ -155,6 +155,29 @@ num_descs_for_type(VkDescriptorType type, bool static_sampler, bool bindless)
    return num_descs;
 }
 
+/* Private layout hint shared with XStation's graphics pipeline creator.
+ * The renderer owns the layout until pipeline retirement. A marked binding
+ * is single-stage, statically NonWritable, not copied between layouts and
+ * never a push, variable-count or dynamic descriptor. Unknown layouts and
+ * writable buffers retain the ordinary paired UAV and SRV. */
+struct xs_read_view_layout {
+   VkStructureType sType;
+   const void *pNext;
+   uint64_t read_mask;
+   uint32_t abi;
+   uint32_t *accepted;
+};
+
+static bool
+xs_read_only(const struct xs_read_view_layout *hint,
+             const VkDescriptorSetLayoutBinding *b)
+{
+   return hint && b->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+          b->descriptorCount == 1 && b->binding < 64 &&
+          b->stageFlags && !(b->stageFlags & (b->stageFlags - 1)) &&
+          (hint->read_mask & (UINT64_C(1) << b->binding)) != 0;
+}
+
 static VkResult
 dzn_descriptor_set_layout_create(struct dzn_device *device,
                                  const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
@@ -163,6 +186,15 @@ dzn_descriptor_set_layout_create(struct dzn_device *device,
 {
    const VkDescriptorSetLayoutBinding *bindings = pCreateInfo->pBindings;
    uint32_t binding_count = 0, static_sampler_count = 0, total_ranges = 0;
+   const VkBaseInStructure *first = pCreateInfo->pNext;
+   const struct xs_read_view_layout *hint = NULL;
+   if (!device->bindless && !pCreateInfo->flags && first && !first->pNext &&
+       (uint32_t)first->sType == 0x58534231u) {
+      const struct xs_read_view_layout *candidate = pCreateInfo->pNext;
+      if (candidate->abi == 1)
+         hint = candidate;
+   }
+   uint32_t compact_count = 0;
    uint32_t dynamic_ranges_offset = 0, immutable_sampler_count = 0;
    uint32_t dynamic_buffer_count = 0;
    uint32_t range_count[MAX_SHADER_VISIBILITIES][NUM_POOL_TYPES] = { 0 };
@@ -222,13 +254,14 @@ dzn_descriptor_set_layout_create(struct dzn_device *device,
          range_count[visibility][D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV]++;
          total_ranges++;
 
-         if (dzn_descriptor_type_depends_on_shader_usage(desc_type, device->bindless)) {
+         const bool paired = dzn_descriptor_type_depends_on_shader_usage(desc_type, device->bindless) &&
+                             !xs_read_only(hint, &bindings[i]);
+         if (paired) {
             range_count[visibility][D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV]++;
             total_ranges++;
          }
 
-         uint32_t factor =
-            dzn_descriptor_type_depends_on_shader_usage(desc_type, device->bindless) ? 2 : 1;
+         uint32_t factor = paired ? 2 : 1;
          if (vk_descriptor_type_is_dynamic(desc_type))
             dynamic_buffer_count += bindings[i].descriptorCount * factor;
          else
@@ -423,7 +456,9 @@ dzn_descriptor_set_layout_create(struct dzn_device *device,
                          VK_DESCRIPTOR_TYPE_SAMPLER :
                          VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
          }
-         range->RangeType = desc_type_to_range_type(range_type, true);
+         const bool srv_only = xs_read_only(hint, &ordered_bindings[i]);
+         range->RangeType = desc_type_to_range_type(range_type, !srv_only);
+         compact_count += srv_only;
          range->NumDescriptors = desc_count;
          range->BaseShaderRegister = binfos[binding].base_shader_register;
          range->Flags = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ?
@@ -441,7 +476,7 @@ dzn_descriptor_set_layout_create(struct dzn_device *device,
                set_layout->range_desc_count[type] += range->NumDescriptors;
          }
 
-         if (!dzn_descriptor_type_depends_on_shader_usage(desc_type, device->bindless))
+         if (srv_only || !dzn_descriptor_type_depends_on_shader_usage(desc_type, device->bindless))
             continue;
 
          assert(idx + 1 < range_count[visibility][type]);
@@ -464,6 +499,7 @@ dzn_descriptor_set_layout_create(struct dzn_device *device,
    free(ordered_bindings);
 
    *out = dzn_descriptor_set_layout_to_handle(set_layout);
+   if (hint && hint->accepted) *hint->accepted = compact_count;
    return VK_SUCCESS;
 }
 
@@ -491,7 +527,10 @@ dzn_descriptor_set_layout_get_heap_offset(const struct dzn_descriptor_set_layout
        !dzn_descriptor_type_depends_on_shader_usage(layout->bindings[b].type, bindless))
       return ~0;
 
-   if (alt)
+   /* A compact storage buffer has just the SRV. Return its primary offset
+    * for both queries, including descriptor update template construction. */
+   if (alt && !(layout->bindings[b].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+                layout->ranges[visibility][type][range_idx].RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV))
       range_idx++;
 
    assert(range_idx < layout->range_count[visibility][type]);
@@ -1755,6 +1794,11 @@ dzn_descriptor_set_write_buffer_desc(struct dzn_device *device,
    }
 
    bool primary_writable = desc_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+   if (primary_writable && heap_offset == alt_heap_offset) {
+      dzn_descriptor_heap_write_buffer_desc(device, &set->pool->heaps[type],
+                                            set->heap_offsets[type] + heap_offset, false, bdesc);
+      return;
+   }
 
    dzn_descriptor_heap_write_buffer_desc(device, &set->pool->heaps[type],
                                          set->heap_offsets[type] + heap_offset,
@@ -2192,7 +2236,14 @@ dzn_AllocateDescriptorSets(VkDevice dev,
       /* Couldn't find one for re-use, check if there's enough space at the end */
       if (!is_reuse) {
          dzn_foreach_pool_type(type) {
-            if (pool->free_offset[type] + total_desc_count[type] > pool->desc_count[type]) {
+            /* dzn_descriptor_set_init rounds a new range up to an even
+             * slot on bindless devices. Check that same range before
+             * committing it, including any padding at the pool boundary.
+             */
+            uint64_t first = pool->free_offset[type];
+            if (device->bindless)
+               first += first & 1u;
+            if (first + total_desc_count[type] > pool->desc_count[type]) {
                dzn_FreeDescriptorSets(dev, pAllocateInfo->descriptorPool, i, pDescriptorSets);
                return vk_error(device, VK_ERROR_FRAGMENTED_POOL);
             }

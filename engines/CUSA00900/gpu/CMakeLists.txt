@@ -242,7 +242,20 @@ target_compile_options(bbgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-f
 if (NOT WIN32)
     target_link_options(bbgpu PRIVATE -Wl,--allow-shlib-undefined)
 endif()
-target_link_libraries(bbgpu PRIVATE ffx-vulkan::portable ffx-vulkan::fsr4-v07-vulkan)
+
+include(FetchContent)
+set(ZLIB_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+set(ZLIB_COMPAT OFF CACHE BOOL "" FORCE)
+set(ZLIB_ALIASES OFF CACHE BOOL "" FORCE)
+set(ZLIBNG_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(xstation_zlibng
+    URL https://github.com/zlib-ng/zlib-ng/archive/refs/tags/2.3.3.tar.gz
+    URL_HASH SHA256=f9c65aa9c852eb8255b636fd9f07ce1c406f061ec19a2e7d508b318ca0c907d1)
+FetchContent_MakeAvailable(xstation_zlibng)
+target_include_directories(bbgpu PRIVATE ../src)
+target_link_libraries(bbgpu PRIVATE zlib-ng::zlibstatic ffx-vulkan::portable
+    ffx-vulkan::fsr4-v07-vulkan ffx-vulkan::fsr3-vk-framegeneration-3.1.6)
+
 target_link_libraries(bbgpu PUBLIC Vulkan::Headers fmt::fmt Boost::headers magic_enum::magic_enum
     tsl::robin_map GPUOpen::VulkanMemoryAllocator PkgConfig::XXHASH PkgConfig::SDL3 PkgConfig::FFMPEG miniz::miniz Zydis::Zydis sirit)
 if (WIN32)
@@ -251,6 +264,19 @@ if (WIN32)
     target_compile_definitions(bbgpu PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(bbgpu PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/shim/bb_win_compat.h)
     target_include_directories(bbgpu PRIVATE third_party/xbyak)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
+        # Match the console renderer build, including the SIMD index scan.
+        set_property(SOURCE
+            shadps4/video_core/buffer_cache/buffer_cache.cpp
+            shadps4/video_core/amdgpu/liverpool.cpp
+            shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+            shadps4/video_core/renderer_vulkan/vk_pipeline_common.cpp
+            shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+            shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+            shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+            shim/bbport_copy.cpp
+            APPEND PROPERTY COMPILE_OPTIONS -mtune=znver2 -msse4.2 -mpopcnt -mavx -fomit-frame-pointer)
+    endif()
     target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm)
 else()
     target_link_libraries(bbgpu PUBLIC PkgConfig::X11)
@@ -271,6 +297,7 @@ add_library(xstation-runtime SHARED ../src/probe.c ${BB_RUNTIME} ../src/compat_w
     ../src/uwp_runtime_entry.c)
 set_target_properties(xstation-runtime PROPERTIES PREFIX "" OUTPUT_NAME "bb-uwp-runtime" C_STANDARD 11 C_EXTENSIONS OFF)
 target_compile_definitions(xstation-runtime PRIVATE BB_UWP_RUNTIME_MODULE=1)
-target_include_directories(xstation-runtime PRIVATE .. ../src)
-target_link_libraries(xstation-runtime PRIVATE bbgpu atrac9 Zydis::Zydis onecore bcrypt ws2_32 ole32 d3d12 -pthread)
+target_include_directories(xstation-runtime PRIVATE .. ../src shim shadps4)
+find_library(XSTATION_LZ4 NAMES liblz4.a REQUIRED)
+target_link_libraries(xstation-runtime PRIVATE bbgpu atrac9 ${XSTATION_LZ4} Zydis::Zydis onecore bcrypt ws2_32 ole32 d3d12 -pthread)
 target_link_options(xstation-runtime PRIVATE -Wl,--disable-high-entropy-va)

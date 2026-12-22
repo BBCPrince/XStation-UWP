@@ -1,3 +1,4 @@
+#include "bb_port_fixes.h" // ports 2026-12-08
 #include <cstdio>
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -23,6 +24,10 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+namespace Vulkan::LiverpoolToVK { // ports 2026-12-08 (liverpool_to_vk.cpp)
+vk::Format VertexInputFormat(const AmdGpu::Buffer& buffer);
+u32 VertexInputStride(const AmdGpu::Buffer& buffer);
+}
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -44,6 +49,11 @@ extern thread_local bool g_shader_prebuild_test;
 extern thread_local const std::vector<unsigned>* g_shader_fake_flat;
 extern thread_local const void* g_shader_fake_fetch;
 
+#include "fusion.h"
+#include <map>
+#include <algorithm>
+extern thread_local bool g_cache_load_throws;
+extern thread_local bool xs_recipe_decoding;
 namespace Vulkan {
 
 using Shader::HwStage;
@@ -302,6 +312,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
 bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
                     std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
                     Shader::StageSpecialization& spec, size_t& perm_idx);
+std::filesystem::path BbPipelineCacheDir();
 #include "vk_recipe_cache.inc"
 
 PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
@@ -381,7 +392,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                vk::to_string(cache_result));
     pipeline_cache = std::move(cache);
     // XStation 2026-11-16: a first start with a recipe rebuilds the cache before the warm-up.
-    RecipeColdStart(instance, profile);
+    if (!RecipeColdStart(instance, profile)) return;
     // Preloading constructs graphics/compute pipelines using this handle.
     WarmUp();
 }
@@ -463,6 +474,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
         CompileTimer timer;
 
+        const auto live_start = std::chrono::steady_clock::now();
         GraphicsPipeline::SerializationSupport sdata{};
         it.value() = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
@@ -475,6 +487,8 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             return nullptr;
         }
 
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-live_start).count();
+        if (us >= 4000) std::fprintf(stderr,"XsBuild446 live=%016llx us=%lld\n",(unsigned long long)pipeline_hash,(long long)us);
         RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
 
@@ -752,6 +766,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
 bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     const auto& regs = (*sel.regs);
     auto& key = sel.graphics_key;
+    if(Fusion::capture && sel.fetch_shader)Fusion::Recycled()=std::move(sel.fetch_shader);
     sel.fetch_shader = std::nullopt;
 
     Shader::Backend::Bindings binding{};
@@ -777,7 +792,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
                  key.stage_hashes[stage_out_idx]) =
             GetProgram(sel, stage_in, stage_out, params, binding);
         if (fetch_shader_) {
-            sel.fetch_shader = fetch_shader_;
+            sel.fetch_shader = std::move(fetch_shader_); // audit 2026-12-05: was a copy per draw
         }
         return true;
     };
@@ -879,10 +894,10 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
                        "Vertex attribute binding count exceeded limit: {} >= {}", vertex_binding,
                        MaxVertexBufferCount);
             if (!instance.IsExtendedDynamicStateSupported()) {
-                key.vertex_buffer_strides[vertex_binding] = buffer.GetStride();
+                key.vertex_buffer_strides[vertex_binding] = Vulkan::LiverpoolToVK::VertexInputStride(buffer);
             }
             key.vertex_buffer_formats[vertex_binding++] =
-                Vulkan::LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
+                Vulkan::LiverpoolToVK::VertexInputFormat(buffer); // ports 2026-12-08
         }
     }
 
@@ -897,6 +912,10 @@ bool PipelineCache::RefreshComputeKey() {
         GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding);
     return true;
 }
+
+// audit round 3: a new program's SPIR-V is saved once its permutation number is known
+static thread_local bool bb_defer_binary = false;
+static thread_local std::vector<u32> bb_deferred_spv;
 
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                               const std::span<const u32>& code, size_t perm_idx,
@@ -922,7 +941,11 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
         module = CompileSPV(spv, instance.GetDevice());
     }
 
-    RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+    if (bb_defer_binary) { // audit round 3
+        bb_deferred_spv = spv;
+    } else {
+        RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+    }
 
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
     Vulkan::SetObjectName(instance.GetDevice(), module, name);
@@ -931,6 +954,51 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
                                  patch ? *patch : std::span<const u32>{}, is_patched);
     }
     return module;
+}
+
+// audit round 3: the cache folder as cache_storage.cpp names it (empty: archived or off)
+std::filesystem::path BbPipelineCacheDir() {
+    if (!EmulatorSettings.IsPipelineCacheEnabled() || EmulatorSettings.IsPipelineCacheArchived()) {
+        return {};
+    }
+    auto dir = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
+               std::string{Common::ElfInfo::Instance().GameSerial()};
+    if (const char* name = std::getenv("BB_PIPELINE_CACHE_NAMESPACE"); name && *name) {
+        const std::string scope{name};
+        const bool valid = scope.size() <= 64 && std::ranges::all_of(scope, [](unsigned char c) {
+            return std::isalnum(c) || c == '-' || c == '_';
+        });
+        if (valid) {
+            dir /= scope;
+        }
+    }
+    return dir;
+}
+
+// audit round 3: the number for a new permutation. One the next warm-up loads must not take a number whose
+// files an earlier session saved (old pipeline keys point at them).
+bool BbSavedSpecMatches(u64 perm_hash, const Shader::StageSpecialization& spec); // vk_pipeline_serialization.cpp
+static size_t BbNewPermIndex(u64 hash, size_t first, bool motion_vs, const Shader::StageSpecialization& spec) {
+    if (motion_vs) {
+        return first; // its metadata never loads (LoadShaderMeta)
+    }
+    static const auto dir = BbPipelineCacheDir();
+    if (dir.empty()) {
+        return first;
+    }
+    size_t idx = first;
+    std::error_code ec;
+    // a saved one with the same specialization is this very variant: its number is reused (no growth)
+    while (idx < first + 256 &&
+           std::filesystem::exists(dir / fmt::format("{:#018x}.meta", u64(HashCombine(hash, idx))), ec) &&
+           !BbSavedSpecMatches(HashCombine(hash, idx), spec)) {
+        ++idx;
+    }
+    if (idx != first) {
+        std::printf("Pipeline cache: shader %#018llx permutation %zu holds another variant saved by an earlier session; the new one is %zu\n",
+                    (unsigned long long)hash, first, idx);
+    }
+    return idx;
 }
 
 PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage hw_stage,
@@ -982,20 +1050,27 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     if (it_pgm == program_cache.end()) {
         auto new_program = std::make_unique<Program>(hw_stage, sw_stage, params);
         auto start = binding;
+        bb_defer_binary = true; // audit round 3: the number needs the specialization
         const auto module =
             CompileModule(new_program->info, runtime_info, params.code, 0, binding);
+        bb_defer_binary = false;
         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
-        const auto perm_hash = HashCombine(params.hash, 0);
+        const size_t first_idx = BbNewPermIndex(params.hash, 0,
+            hw_stage == Shader::HwStage::Vertex && runtime_info.hw.vs.motion_vectors, spec);
+        RegisterShaderBinary(std::move(bb_deferred_spv), new_program->info.pgm_hash, first_idx);
+        bb_deferred_spv = {};
+        const auto perm_hash = HashCombine(params.hash, first_idx);
 
-        RegisterShaderMeta(new_program->info, spec.fetch_shader_data, spec, perm_hash, 0);
-        new_program->AddPermut(module, std::move(spec));
+        RegisterShaderMeta(new_program->info, spec.fetch_shader_data, spec, perm_hash, first_idx);
+        new_program->InsertPermut(module, std::move(spec), first_idx);
+        new_program->last_used = first_idx;
         new_program->info_template = std::make_unique<Shader::Info>(new_program->info);
         Program* program = new_program.get();
         {
             std::unique_lock lk{programs_mutex};
             program_cache.emplace(params.hash, std::move(new_program));
         }
-        return std::make_tuple(&program->info, module, program->modules[0].spec.fetch_shader_data,
+        return std::make_tuple(&program->info, module, program->modules[first_idx].spec.fetch_shader_data,
                                perm_hash);
     }
 
@@ -1009,6 +1084,18 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
     info.user_data = params.user_data;
     info.RefreshFlatBuf();
+    const size_t prior=program->last_used;
+    if(Fusion::capture && prior<program->modules.size() &&
+       Fusion::MatchCurrent(program->modules[prior].spec,info,runtime_info,profile,binding)){
+        info.AddBindings(binding);
+        const auto& use=program->modules[prior];
+        if(use.spec.fetch_shader_data){
+            auto& local=Fusion::Recycled();
+            local=use.spec.fetch_shader_data;
+            return std::make_tuple(&info,use.module,std::move(local),HashCombine(params.hash,prior));
+        }
+        return std::make_tuple(&info,use.module,use.spec.fetch_shader_data,HashCombine(params.hash,prior));
+    }
     auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
 
     size_t perm_idx = program->modules.size();
@@ -1026,11 +1113,15 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     }
     if (it == program->modules.end()) {
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
+        perm_idx = BbNewPermIndex(params.hash, perm_idx, // audit round 3
+            hw_stage == Shader::HwStage::Vertex && spec.runtime_info.hw.vs.motion_vectors, spec);
+        perm_hash = HashCombine(params.hash, perm_idx);
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
         std::unique_lock lk{programs_mutex};
-        program->AddPermut(module, std::move(spec));
+        program->InsertPermut(module, std::move(spec), perm_idx);
+        program->last_used = perm_idx;
     } else {
         info.AddBindings(binding);
         module = it->module;
@@ -1099,8 +1190,14 @@ std::optional<std::vector<u32>> PipelineCache::GetShaderPatch(u64 hash, Shader::
 
     using namespace Common::FS;
     const auto patch_dir = GetUserPath(PathType::ShaderDir) / "patch";
-    if (!std::filesystem::exists(patch_dir)) {
-        std::filesystem::create_directories(patch_dir);
+    // audit 2026-12-05: looked on disk at every compile; now once per session (the folder is empty).
+    static const bool any_patches = [&] {
+        std::error_code error;
+        return std::filesystem::is_directory(patch_dir, error) &&
+               !std::filesystem::is_empty(patch_dir, error) && !error;
+    }();
+    if (!any_patches) {
+        return {};
     }
     const auto filename = fmt::format("{}.{}", GetShaderName(stage, hash, perm_idx), ext);
     const auto filepath = patch_dir / filename;

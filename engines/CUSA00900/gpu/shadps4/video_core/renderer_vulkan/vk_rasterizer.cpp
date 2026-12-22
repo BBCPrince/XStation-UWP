@@ -1,7 +1,13 @@
+#include "xs196_pgo.h"
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <xxhash.h>
+extern "C" void bb_mark_mesh(unsigned long long tick);
+#include <array>
+#include <bit>
+#include <bitset>
+#include <cstring>
 #include <mutex>
 #include <set>
 #include "video_core/renderer_vulkan/ui_composition.h"
@@ -29,8 +35,41 @@
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
+#include "bb_bound_arena.h"
+#include "bb_port_fixes.h" // ports 2026-12-08
+
+namespace VideoCore {
+bool BbIsTwinView(VkImageView view); // image.cpp, audit 2026-12-05
+}
 
 namespace Vulkan {
+namespace PortsIndirectGuard { // ports 2026-12-08 (Bloodborne-Ports-20261208/src/ports_indirect_guard.cpp)
+void Check(const Instance& instance, Scheduler& scheduler, vk::Buffer& args, u64& offset, u32 size, u64 hash,
+           u64 address);
+}
+
+
+// ports 2026-12-08 (clear_layer, visy 0.8.2 / deadinside28 0fc2921c): the layer of an array or cube image (one mip)
+// that `size` bytes at `address` are exactly.
+static VideoCore::ImageId PortsFindImageLayer(VideoCore::TextureCache& cache, VAddr address, size_t size, u32& layer) {
+    VideoCore::ImageId found{};
+    cache.ForEachImageInRegion(address, size, [&](VideoCore::ImageId id, VideoCore::Image& image) {
+        const auto& info = image.info;
+        const u32 layers = info.resources.layers;
+        if (found || info.resources.levels != 1 || layers < 2 || info.guest_size % layers != 0 ||
+            address < info.guest_address) {
+            return;
+        }
+        const u64 layer_size = info.guest_size / layers;
+        const u64 offset = address - info.guest_address;
+        if (size != layer_size || offset % layer_size != 0 || offset / layer_size >= layers) {
+            return;
+        }
+        layer = u32(offset / layer_size);
+        found = id;
+    });
+    return found;
+}
 
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
@@ -315,6 +354,111 @@ static std::pair<u32, u32> GetDrawOffsets(
     return {vertex_offset, instance_offset};
 }
 
+// DrawIndexed uses the largest referenced index, not necessarily the last
+// record in a guest vertex descriptor. Keep the original base address and
+// include all earlier records, so vertex IDs, strides and shader offsets
+// do not need to change. Never infer a range from the count alone.
+namespace {
+struct IndexedPrefix {
+    static constexpr u32 MinBytes = 256 * 1024;
+    static constexpr u32 MaxIndexBytes = 128 * 1024;
+    static constexpr u32 KeepBytes = 64 * 1024;
+
+    static bool Enabled() {
+        static const bool on = [] {
+            const auto* p = std::getenv("BB_INDEXED_PREFIX");
+            return p && *p == '1';
+        }();
+        return on;
+    }
+    static u32 Limit(u32 bytes, u32 stride, u64 last, bool per_vertex) {
+        // Vertex formats are at most 16 bytes. Retain the final complete
+        // stride and a guard for formats that extend beyond the stride.
+        if (!per_vertex || !stride || bytes < MinBytes || last >= bytes / stride)
+            return bytes;
+        return u32(std::min<u64>(bytes, std::max<u64>(KeepBytes, (last+1)*stride+16)));
+    }
+    template<typename T,typename Read>
+    static u64 Scan(u32 count, Read read, const void*& data) {
+        static thread_local std::vector<T> scratch;
+        if (scratch.size() < count) scratch.resize(count);
+        read(reinterpret_cast<u8*>(scratch.data()), size_t(count)*sizeof(T));
+        data = scratch.data();
+        T highest = 0;
+        // Treat even restart markers as indices. This only overestimates.
+        for (u32 i=0; i<count; ++i) highest=std::max(highest,scratch[i]);
+        return u64(highest);
+    }
+    inline static thread_local IndexedPrefix* current=nullptr;
+    IndexedPrefix* parent = current;
+    const VideoCore::Buffer** old_pin=VideoCore::MeshUploads::held_index;
+    const VideoCore::Buffer* index=nullptr;
+    bool packed=false;
+    u64 packed_offset=0;
+    VAddr address=0;
+    bool valid=false;
+    const u32 start;
+    bool eligible;
+    bool checked=false, use=false;
+    const void* snapshot=nullptr;
+    u32 bytes=0;
+    u64 last=0;
+    IndexedPrefix(bool direct, u32 offset) : start(offset),eligible(direct && !parent && Enabled()) {
+        current = this;
+    }
+    ~IndexedPrefix() {
+        VideoCore::MeshUploads::held_index=old_pin;
+        current=parent;
+    }
+    static bool InUse() { return current && current->use; }
+    // Use the same tracked GPU index range for the draw. A CPU write
+    // triggers a new upload before lookup; GPU stores, uploads, image
+    // copies and evictions invalidate overlapping entries. Cache only the
+    // highest raw index, never the vertex base, a host pointer or a handle.
+    struct Entry {
+        u64 address,a,b,highest;
+        u32 bytes,width;
+    };
+    template <typename Read,typename Dirty>
+    void Measure(u32 count,u32 width,u32 base,Read read,Dirty dirty) {
+        using Version=VideoCore::IndexVersions;
+        static_assert(MaxIndexBytes<=(1u<<Version::Shift));
+        // Several interleaved mesh streams can map to the same slot on
+        // every draw. Keep four keys per set within the same 4096 entries.
+        // Only a replacement writes a slot. Hits never move the data.
+        struct Bucket { std::array<Entry,4> keys; unsigned next; };
+        static thread_local std::array<Bucket,1024> cache{};
+        const u64 end=address+bytes-1;
+        const u64 a=Version::Read(address), b=Version::Read(end);
+        const u64 hash=((address>>1) ^ (u64(count)*0x9e37u))*0x9e3779b97f4a7c15ULL;
+        auto& bucket=cache[hash>>54];
+        Entry* entry=nullptr;
+        for (auto& key:bucket.keys) {
+            if (key.address==address && key.bytes==bytes && key.width==width) {
+                entry=&key;
+                break;
+            }
+        }
+        static thread_local u64 hits=0, scans=0;
+        if(entry && entry->a==a && entry->b==b) {
+            ++hits;
+        } else {
+            ++scans;
+            const u64 highest=width==2 ? Scan<u16>(count,read,snapshot)
+                                      : Scan<u32>(count,read,snapshot);
+            if (dirty() || a!=Version::Read(address) || b!=Version::Read(end)) return;
+            if (!entry) entry=&bucket.keys[bucket.next++ & 3u];
+            *entry={address,a,b,highest,bytes,width};
+        }
+        if (VideoCore::MeshUploads::Trace() && !((hits+scans)&131071))
+            std::printf("Index bounds: hits=%llu scans=%llu\n",
+                        (unsigned long long)hits,(unsigned long long)scans);
+        last=u64(base)+entry->highest;
+        valid=true;
+    }
+};
+} // namespace
+
 void Rasterizer::EliminateFastClear() {
     auto& col_buf = Regs().color_buffers[0];
     if (!col_buf || !col_buf.info.fast_clear) {
@@ -442,26 +586,63 @@ bool Rasterizer::IsGpuSideThreadId(u32 tid) const {
     return tid == liverpool->GetGpuCommandProcessorThreadId();
 }
 
-void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
-    if (!draw_pipe || !size) {
-        return;
-    }
-    // Draws write the same buffers over and over: an entry for the range only moves on.
-    const u64 position = draw_pipe->Head();
+namespace {
+// Stage A owns this list. A shader's output is known before Begin(), when
+// the pipe head still refers to the PREVIOUS packet. Begin can also wrap
+// and publish padding. Keep these entries live until Commit gives us the
+// real endpoint, including while checking other bindings in this packet.
+constexpr u64 BuildingPacket = ~u64{0};
+
+template <class Writes>
+void TrackGpuWrite(Writes& pending_writes, VAddr& pending_min, VAddr& pending_max,
+                   VAddr address, u64 size, u64 position) {
+    if (!size) return;
     const VAddr end = address + size;
+    pending_min = std::min(pending_min, address);
+    pending_max = std::max(pending_max, end);
     for (auto& write : pending_writes) {
         if (address <= write.end && write.begin <= end) {
             write.begin = std::min(write.begin, address);
             write.end = std::max(write.end, end);
-            write.position = position;
-            pending_min = std::min(pending_min, address);
-            pending_max = std::max(pending_max, end);
+            write.position = std::max(write.position, position);
+            // The tail marks whether this packet has writes. Erase_if
+            // preserves order and never reaps a BuildingPacket entry.
+            if (position == BuildingPacket && &write != &pending_writes.back())
+                std::swap(write, pending_writes.back());
             return;
         }
     }
     pending_writes.push_back({address, end, position});
-    pending_min = std::min(pending_min, address);
-    pending_max = std::max(pending_max, end);
+}
+
+template <class Writes>
+void PublishShaderWrites(Writes& writes, u64 end) {
+    if (writes.empty() || writes.back().position != BuildingPacket) return;
+    for (auto& write : writes) {
+        if (write.position == BuildingPacket) write.position = end;
+    }
+}
+
+void TraceRingBypass(const char* reason, u64 hash, u64 size) {
+    static const bool enabled = [] {
+        const char* p = std::getenv("BB_FLICKER_DETECT");
+        return p && p[0] == '2';
+    }();
+    if (!enabled) return;
+    static thread_local u64 count = 0;
+    ++count;
+    if (count > 16 && (count & (count - 1)) != 0) return;
+    std::printf("Ring bypass: %s count=%llu shader=%llx bytes=%llu record_us=%llu\n", reason,
+                (unsigned long long)count, (unsigned long long)hash, (unsigned long long)size,
+                (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+} // namespace
+
+void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
+    if (!draw_pipe) return;
+    // DMA and WriteData call here after the command has been queued.
+    TrackGpuWrite(pending_writes, pending_min, pending_max, address, size, draw_pipe->Head());
 }
 
 bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
@@ -536,17 +717,67 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         }
         const u64 size = memory->ClampRangeSize(address, vsharp.GetSize());
         if (desc.is_written) {
-            NotePendingGpuWrite(address, size);
+            TrackGpuWrite(pending_writes, pending_min, pending_max, address, size, BuildingPacket);
             continue;
         }
         // The stream path of BufferCache::ObtainBuffer, taken here: small, read-only, not
         // written by the GPU (now or by work still queued for the recording thread).
-        if (size == 0 || size > VideoCore::BufferCache::STREAM_THRESHOLD ||
-            buffer_cache.IsRegionGpuModified(address, size) || PendingWriteOverlaps(address, size)) {
+        if (size == 0 || size > VideoCore::BufferCache::STREAM_THRESHOLD) continue;
+        // Acquire the consumer's completion BEFORE looking at the dirty bits it
+        // publishes. In the reverse order, a writer finishing between checks
+        // could make both tests return false.
+        if (PendingWriteOverlaps(address, size)) {
+            TraceRingBypass("pending", stage.pgm_hash, size);
             continue;
         }
+        if (buffer_cache.IsRegionGpuModified(address, size)) continue;
         copy(index, nullptr, address, size);
     }
+}
+
+// libc++ has no public find_next on std::bitset. Validate the representation
+// once before using packed words. memcpy avoids aliasing library internals.
+// Unknown representations continue through the original portable scan.
+template <size_t N>
+static bool PackedRegisterMask() {
+    using Mask = std::bitset<N>;
+    using Words = std::array<u64, N / 64>;
+    if constexpr (N % 64 != 0 || sizeof(Mask) != sizeof(Words) ||
+                  !std::is_trivially_copyable_v<Mask>) {
+        return false;
+    } else {
+        for (size_t i = 0; i < N; ++i) {
+            Mask bit{};
+            bit.set(i);
+            Words expected{};
+            expected[i / 64] = u64{1} << (i % 64);
+            if (std::memcmp(&bit, expected.data(), sizeof(bit)) != 0) return false;
+        }
+        return true;
+    }
+}
+
+template <size_t N>
+static inline u32 GatherRegisterBlocks(const std::bitset<N>& mask, std::array<u16,N>& blocks,
+                                      bool packed) {
+    static_assert(N <= 65536);
+    u32 count = 0;
+    if (packed) {
+        for (u32 i = 0; i < N / 64; ++i) {
+            u64 bits;
+            std::memcpy(&bits, reinterpret_cast<const unsigned char*>(&mask) + i * sizeof(bits),
+                        sizeof(bits));
+            while (bits) {
+                blocks[count++] = static_cast<u16>(i * 64 + std::countr_zero(bits));
+                bits &= bits - 1;
+            }
+        }
+    } else if (mask.any()) {
+        for (u32 block = 0; block < N; ++block) {
+            if (mask.test(block)) blocks[count++] = static_cast<u16>(block);
+        }
+    }
+    return count;
 }
 
 void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_prepared,
@@ -567,13 +798,14 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         blocks[num_blocks++] = static_cast<u16>(block);
     }
 #else
-    if (dirty.blocks.any()) {
-        for (size_t block = 0; block < dirty.blocks.size(); ++block) {
-            if (dirty.blocks.test(block)) {
-                blocks[num_blocks++] = static_cast<u16>(block);
-            }
-        }
-    }
+    static const bool packed = [] {
+        const char* enabled = std::getenv("BB_PACKED_REGISTERS");
+        if (!enabled || *enabled != '1' || !PackedRegisterMask<AmdGpu::RegDirty::NumBlocks>())
+            return false;
+        std::puts("Draw: packed register scan enabled");
+        return true;
+    }();
+    num_blocks = GatherRegisterBlocks(dirty.blocks, blocks, packed);
 #endif
     const auto stages =
         pipeline ? pipeline->GetStages() : std::span<const Shader::Info* const>{};
@@ -673,6 +905,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     }
     dirty.Clear();
     draw_pipe->Commit(static_cast<u32>(out - start));
+    PublishShaderWrites(pending_writes, draw_pipe->Head());
     PrintPipeStats();
 }
 
@@ -1001,23 +1234,86 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                          UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2));
     }
     const PreparedDraw* draw_prepared = bind_prepared;
+    // On dense Dozen buffers the first indexed use of a newly copied mesh
+    // can read stale data. Submit the transfer before the draw that consumes
+    // it. No host wait, no saved buffer references crossing a submission.
+    // Re-resolve any inputs affected by a submission, arena migration or
+    // upload. An unchanged draw can keep its first resolution in this call.
+    using Mesh=VideoCore::MeshUploads;
+    const bool mesh_draw=is_indexed && regs.num_indices>8 && pipeline->GetFetchShader();
+    IndexedPrefix prefix(mesh_draw && Mesh::Enabled() && !FrameCapture::Active(), index_offset);
+    const auto before_mesh=Mesh::generation;
+    const auto mesh_tick=scheduler.CurrentTick();
+    bool warm=false;
+    if (mesh_draw && Mesh::Enabled()) {
+        const bool prior_barrier=needs_barrier;
+        ResolveVertexBuffers(pipeline,draw_prepared);
+        ResolveIndexBuffer(index_offset);
+        warm=Mesh::Reuse() && before_mesh==Mesh::generation && mesh_tick==scheduler.CurrentTick();
+        if (!warm) {
+            bound_vertex_buffers.clear();
+            bound_index_buffer.reset();
+            needs_barrier=prior_barrier;
+        }
+        if (before_mesh!=Mesh::generation) {
+            runtime.FlushBarriers();
+            scheduler.Flush();
+            static thread_local u64 submissions=0;
+            if (++submissions==1 || (submissions&255)==0)
+                std::printf("Mesh uploads: %llu early submissions\n",(unsigned long long)submissions);
+        }
+    }
+    const bool submitted_mesh=mesh_draw && before_mesh!=Mesh::generation;
     // bbport: vertex and index buffers are resolved while the helper binds textures (their
     // commands are recorded after BeginRendering, as before).
-    draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, true, false};
+    draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, !warm, warm};
+    VideoCore::BindingMoves moved;
     const bool bound = BindResources(pipeline);
     bind_prepared = nullptr; // indirect draws and dispatches bind without prepared sharps
     const bool inputs_resolved = draw_inputs.resolved;
     draw_inputs.pending = false;
     if (!bound) {
+        if (warm) {
+            bound_vertex_buffers.clear();
+            bound_index_buffer.reset();
+        }
         return;
     }
     const auto state = BeginRendering(pipeline);
 
-    if (!inputs_resolved) {
+    // A later storage or image binding can invalidate the first resolution.
+    // In that case gather the inputs again before any saved handle is used.
+    const bool keep=Mesh::CanKeep(warm,!moved.Empty(),mesh_tick,scheduler.CurrentTick(),
+                                  before_mesh,Mesh::generation);
+    if (keep && Mesh::Trace()) {
+        static thread_local u64 reuses=0;
+        if (++reuses==1 || !(reuses&262143))
+            std::printf("Mesh inputs: %llu same-draw reuses\n",(unsigned long long)reuses);
+    }
+    if (!inputs_resolved || (warm && !keep)) {
         ResolveVertexBuffers(pipeline, draw_prepared);
         if (is_indexed) {
             ResolveIndexBuffer(index_offset);
         }
+    }
+    if (!moved.Empty()) {
+        needs_barrier |= moved.Storage(bound_buffers,buffer_infos);
+        needs_barrier |= moved.Geometry(bound_vertex_buffers,vertex_binds,bound_index_buffer,index_bind);
+    }
+    if (prefix.use) {
+        // The buffer may have been relocated by a later vertex/descriptor
+        // binding in this draw. Use the live allocation at its new offset.
+        const auto* current=prefix.index;
+        ASSERT(current && (prefix.packed || current->IsInBounds(prefix.address,prefix.bytes)));
+        const u64 offset=prefix.packed ? prefix.packed_offset : current->Offset(prefix.address);
+        ASSERT(offset+prefix.bytes<=current->SizeBytes());
+        const bool bounded = instance.IsExtendedDynamicStateSupported();
+        const u64 read_offset=bounded ? offset : 0;
+        const u64 read_size=bounded ? prefix.bytes : current->SizeBytes();
+        needs_barrier |= runtime.IsBufferAccessed(current,read_offset,read_size);
+        bound_index_buffer=BoundRead{current,read_offset,read_size};
+        index_bind={current->Handle(),offset,regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16
+                                             ? vk::IndexType::eUint16 : vk::IndexType::eUint32};
     }
     EmitVertexBuffers();
     if (is_indexed) {
@@ -1142,6 +1438,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const u32 num_instances = regs.num_instances.NumInstances();
     const u32 first_vertex = vertex_offset;
     const u32 first_instance = instance_offset;
+    if (Mesh::Trace() && mesh_draw && before_mesh!=Mesh::generation) {
+        // Capture reference meshes in both conditions, including clean frames.
+        // These selection criteria affect the thumbnail recorder alone.
+        if (num_indices==18528 || num_indices==4464 || num_indices==7128 ||
+            num_indices==8826 || num_indices==15864 || num_indices==18606 ||
+            num_indices==18483) {
+            bb_mark_mesh(scheduler.CurrentTick());
+            std::printf("Mesh marker: vs=%08x indices=%u early=%u submit_tick=%llu\n",
+                u32(vs_info.pgm_hash),num_indices,unsigned(submitted_mesh),
+                (unsigned long long)scheduler.CurrentTick());
+        }
+    }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
         if (is_indexed) {
@@ -1227,17 +1535,18 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                          cb_descs[0].first, db_desc.first,
                          UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2));
     }
+    VideoCore::BindingMoves moved;
     if (!BindResources(pipeline)) {
         return;
     }
     const auto state = BeginRendering(pipeline);
 
-    BindVertexBuffers(pipeline);
+    ResolveVertexBuffers(pipeline,nullptr);
     if (is_indexed) {
-        BindIndexBuffer();
+        ResolveIndexBuffer(0);
     }
 
-    const auto [buffer, base] =
+    auto [buffer, base] =
         buffer_cache.ObtainBuffer(indirect.args, stride * max_count, false);
     needs_barrier |= runtime.IsBufferAccessed(buffer, base, stride * max_count);
 
@@ -1248,6 +1557,13 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         needs_barrier |= runtime.IsBufferAccessed(count_buffer, count_offset, 4);
     }
 
+    if (!moved.Empty()) {
+        needs_barrier |= moved.Storage(bound_buffers,buffer_infos);
+        needs_barrier |= moved.Geometry(bound_vertex_buffers,vertex_binds,bound_index_buffer,index_bind);
+        needs_barrier |= moved.Refresh(buffer,base,stride * max_count);
+    }
+    EmitVertexBuffers();
+    if (is_indexed) EmitIndexBuffer();
     if (needs_barrier) {
         runtime.FlushBarriers();
     }
@@ -1288,6 +1604,16 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             cmdbuf.drawIndirect(args, args_offset, max_count, stride);
         }
     });
+    // A later transfer or compute write must wait for both the indirect
+    // arguments and the optional draw count to have been consumed.
+    if (max_count) {
+        runtime.AccessBuffer(buffer,base,u64(stride)*max_count,
+            vk::PipelineStageFlagBits2::eDrawIndirect,vk::AccessFlagBits2::eIndirectCommandRead);
+    }
+    if (count_address) {
+        runtime.AccessBuffer(count_buffer,count_offset,4,
+            vk::PipelineStageFlagBits2::eDrawIndirect,vk::AccessFlagBits2::eIndirectCommandRead);
+    }
     DebugState.IncDrawCall();
 
     ResetBindings(false);
@@ -1340,10 +1666,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         return;
     }
 
+    VideoCore::BindingMoves moved;
     if (!BindResources(pipeline)) {
         return;
     }
 
+    if (!moved.Empty()) needs_barrier |= moved.Storage(bound_buffers,buffer_infos);
     if (needs_barrier) {
         runtime.FlushBarriers();
     }
@@ -1405,27 +1733,41 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     scheduler.PopPendingOperations();
     const u32 offset = 0;
 
+    VideoCore::BindingMoves moved;
     if (!BindResources(pipeline)) {
         return;
     }
 
     const auto [buffer, base] = buffer_cache.ObtainBuffer(address + offset, size, false);
     needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
+    if (!moved.Empty()) needs_barrier |= moved.Storage(bound_buffers,buffer_infos);
 
     if (needs_barrier) {
         runtime.FlushBarriers();
     }
 
     scheduler.EndRendering();
+    // ports 2026-12-08 (dispatch_check, Supermedo 1.9.8.7): the group counts go through a check first; nonsense
+    // counts (billions of groups) hung the GPU. Recorded before this dispatch's own bindings.
+    vk::Buffer args = buffer->Handle();
+    u64 args_offset = base;
+    PortsIndirectGuard::Check(instance, scheduler, args, args_offset, size,
+                              pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, address);
     pipeline->BindResources(set_writes, push_data);
 
     const vk::Pipeline handle = pipeline->Handle();
-    const vk::Buffer args = buffer->Handle();
-    const u64 args_offset = base;
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
         cmdbuf.dispatchIndirect(args, args_offset);
     });
+    // The guarded route copies from the guest buffer and dispatches from a
+    // private slot. Track the stage that actually read the guest range.
+    if (size) {
+        const bool copied=args!=buffer->Handle() || args_offset!=base;
+        runtime.AccessBuffer(buffer,base,size,
+            copied ? vk::PipelineStageFlagBits2::eCopy : vk::PipelineStageFlagBits2::eDrawIndirect,
+            copied ? vk::AccessFlagBits2::eTransferRead : vk::AccessFlagBits2::eIndirectCommandRead);
+    }
     DebugState.IncDispatch();
 
     ResetBindings(true);
@@ -1811,6 +2153,102 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         }
     };
 
+    // Resolve an ordinary tracked index range before sizing large vertex
+    // bindings. Never inspect GPU-written indices or indirect draws.
+    auto* prefix=IndexedPrefix::current;
+    if (prefix && prefix->eligible && !prefix->checked) {
+        prefix->checked=true;
+        const bool small=regs.index_buffer_type.index_type==AmdGpu::IndexType::Index16;
+        const u32 width=small ? 2u : 4u;
+        const u32 count=regs.num_indices;
+        const auto& vs=pipeline->GetStage(Shader::SwStage::Vertex);
+        const s32 base=s32(GetDrawOffsets(regs,vs,fetch).first);
+        const VAddr ib=regs.index_base_address.Address<VAddr>()+u64(prefix->start)*width;
+        const u64 bytes=u64(count)*width;
+        const u64 max_index=VideoCore::MeshUploads::Packed() ? 1024*1024 : IndexedPrefix::MaxIndexBytes;
+        if (base>=0 && ib && bytes && bytes<=max_index &&
+            prefix->start<=0xffffffffu/width &&
+            std::any_of(guest_buffers.begin(),guest_buffers.end(),[](const auto& b){
+                return b.base_address && b.GetSize()>=IndexedPrefix::MinBytes;
+            }) &&
+            memory->IsValidGpuMapping(ib,0) && memory->ClampRangeSize(ib,bytes)==bytes &&
+            !buffer_cache.IsRegionGpuModified(ib,bytes)) {
+            const auto adjacent=[&]() -> u64 {
+                const u64 ib_end=ib+bytes;
+                if (guest_buffers.size()!=bindings.size() || bindings.size()!=attributes.size())
+                    return 0;
+                for (u32 i=0;i<guest_buffers.size();++i) {
+                    const auto& vb=guest_buffers[i];
+                    const u64 begin=vb.base_address;
+                    const auto& binding=bindings[i];
+                    if (begin<ib_end || begin-ib_end>64*1024 || !vb.GetSize() ||
+                        binding.inputRate!=vk::VertexInputRate::eVertex ||
+                        binding.binding!=i || attributes[i].binding!=i || attributes[i].offset ||
+                        !binding.stride || binding.stride!=vb.GetStride()) continue;
+                    const auto read=[&](u8* dst,u64 n){memory->CopySparseMemory(ib,dst,n);};
+                    const void* unused=nullptr;
+                    const u64 last=u64(base)+(small ? IndexedPrefix::Scan<u16>(count,read,unused)
+                                                   : IndexedPrefix::Scan<u32>(count,read,unused));
+                    return begin+IndexedPrefix::Limit(vb.GetSize(),binding.stride,last,true);
+                }
+                return 0;
+            };
+            {
+                VideoCore::MeshUploads::Adjacent hint(adjacent);
+                VideoCore::MeshUploads::input='I';
+                VideoCore::MeshUploads::index_width=width;
+                VideoCore::MeshUploads::packed_highest=~u64{0};
+                const auto resolved=buffer_cache.ObtainBuffer(ib,u32(bytes),false);
+                prefix->index=resolved.first;
+                prefix->packed=resolved.first->mem_type==VideoCore::MemoryType::Stream;
+                prefix->packed_offset=resolved.second;
+                VideoCore::MeshUploads::index_width=0;
+                VideoCore::MeshUploads::input='-';
+            }
+            prefix->address=ib;
+            prefix->bytes=u32(bytes);
+            VideoCore::MeshUploads::held_index=&prefix->index;
+            prefix->use=true;
+            if (prefix->packed && VideoCore::MeshUploads::packed_highest!=~u64{0}) {
+                prefix->last=u64(base)+VideoCore::MeshUploads::packed_highest;
+                prefix->valid=true;
+            } else if (bytes<=IndexedPrefix::MaxIndexBytes) {
+                prefix->Measure(count,width,u32(base),
+                    [&](u8* dst,u64 n){memory->CopySparseMemory(ib,dst,n);},
+                    [&]{return buffer_cache.IsRegionCpuModified(ib,bytes) ||
+                               buffer_cache.IsRegionGpuModified(ib,bytes);});
+            }
+        }
+    }
+    VertexInputs<u32> limited;
+    if (prefix && prefix->valid && guest_buffers.size()==bindings.size() &&
+        bindings.size()==attributes.size()) {
+        u64 saved=0;
+        for (u32 i=0;i<guest_buffers.size();++i) {
+            const auto& vb=guest_buffers[i];
+            const auto& binding=bindings[i];
+            const u32 stride=LiverpoolToVK::VertexInputStride(vb);
+            const bool vertex=vb.base_address && binding.inputRate==vk::VertexInputRate::eVertex &&
+                binding.binding==i && attributes[i].binding==i && !attributes[i].offset &&
+                stride==binding.stride && stride==vb.GetStride();
+            const u32 used=IndexedPrefix::Limit(vb.GetSize(),stride,prefix->last,vertex);
+            limited.push_back(used);
+            saved+=vb.GetSize()-used;
+        }
+        if (saved) {
+            // Prepared ranges describe the original, untrimmed descriptors.
+            // Rebuild the union and per-binding lookup for the smaller spans.
+            ready=nullptr;
+            if (VideoCore::MeshUploads::Trace()) {
+                static thread_local u64 trimmed=0,indices=0;
+                indices+=prefix->bytes;
+                if (++trimmed==1 || (VideoCore::MeshUploads::Trace() && !(trimmed&65535)))
+                    std::printf("Indexed prefix: draws=%llu index_kib=%llu\n",
+                        (unsigned long long)trimmed,(unsigned long long)(indices>>10));
+            }
+        } else limited.clear();
+    }
+
     // Build list of ranges covering the requested buffers
     VertexInputs<BufferRange> ranges{};
     VertexInputs<BufferRange> ranges_merged{};
@@ -1819,9 +2257,11 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
             ranges_merged.emplace_back(ready->ranges[i].base, ready->ranges[i].end);
         }
     } else {
-        for (const auto& buffer : guest_buffers) {
+        for (u32 i=0;i<guest_buffers.size();++i) {
+            const auto& buffer=guest_buffers[i];
             if (buffer.base_address != 0 && buffer.GetSize() > 0) {
-                ranges.emplace_back(buffer.base_address, buffer.base_address + buffer.GetSize());
+                const u32 bytes=limited.empty() ? buffer.GetSize() : limited[i];
+                ranges.emplace_back(buffer.base_address, buffer.base_address + bytes);
             }
         }
     }
@@ -1845,8 +2285,10 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
     // Map buffers for merged ranges
     for (auto& range : ranges_merged) {
         const u64 size = memory->ClampRangeSize(range.base_address, range.GetSize());
+        VideoCore::MeshUploads::input='v';
         std::tie(range.buffer, range.offset) =
             buffer_cache.ObtainBuffer(range.base_address, size, false);
+        VideoCore::MeshUploads::input='-';
         // Without bounded vertex binds, Vulkan exposes the remainder of the arena.
         // Track it conservatively so later uploads cannot race an earlier draw.
         const bool bounded = instance.IsExtendedDynamicStateSupported();
@@ -1871,15 +2313,17 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
                                    buffer.base_address < range.end_address;
                         });
             ASSERT(host_buffer_info != ranges_merged.cend());
+            VideoCore::BindingMoves::VertexSlot(host_buffers.size(),host_buffer_info-ranges_merged.begin());
             host_buffers.emplace_back(host_buffer_info->buffer->Handle());
             host_offsets.push_back(host_buffer_info->offset + buffer.base_address -
                                    host_buffer_info->base_address);
         } else {
+            VideoCore::BindingMoves::VertexSlot(host_buffers.size(),~u32{0});
             host_buffers.emplace_back(VK_NULL_HANDLE);
             host_offsets.push_back(0);
         }
-        host_sizes.push_back(buffer.GetSize());
-        host_strides.push_back(buffer.GetStride());
+        host_sizes.push_back(limited.empty() ? buffer.GetSize() : limited[host_sizes.size()]);
+        host_strides.push_back(LiverpoolToVK::VertexInputStride(buffer)); // ports 2026-12-08
     }
 
     v.num_buffers = static_cast<u32>(guest_buffers.size());
@@ -1898,6 +2342,10 @@ void Rasterizer::EmitIndexBuffer() {
 }
 
 void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
+    if (IndexedPrefix::InUse()) {
+        bound_index_buffer.reset();
+        return;
+    }
     const auto& regs = Regs();
 
     // Figure out index type and size.
@@ -1909,8 +2357,10 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
 
     // Bind index buffer.
     const u32 index_buffer_size = regs.num_indices * index_size;
+    VideoCore::MeshUploads::input='i';
     const auto [buffer, offset] =
         buffer_cache.ObtainBuffer(index_address, index_buffer_size, false);
+    VideoCore::MeshUploads::input='-';
     const bool bounded = instance.IsExtendedDynamicStateSupported();
     const u64 read_offset = bounded ? offset : 0;
     const u64 read_size = bounded ? index_buffer_size : buffer->SizeBytes();
@@ -2064,16 +2514,25 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
         return false;
     }
 
-    // Find image the buffer alias
-    const auto image1_id =
-        texture_cache.FindImageFromRange(buf1.base_address, buf1.GetSize(), false);
+    // Find image the buffer alias. ports 2026-12-08 (clear_layer): or one layer of an array / cube.
+    auto image1_id = texture_cache.FindImageFromRange(buf1.base_address, buf1.GetSize(), false);
+    u32 layer = 0;
+    bool one_layer = false;
+    if (BbPortFixes::On(BbPortFixes::ClearLayerBit) &&
+        (!image1_id || texture_cache.GetImage(image1_id).info.guest_size != buf1.GetSize())) {
+        const auto layer_id = PortsFindImageLayer(texture_cache, buf1.base_address, buf1.GetSize(), layer);
+        if (layer_id) {
+            image1_id = layer_id;
+            one_layer = true;
+        }
+    }
     if (!image1_id) {
         return false;
     }
 
     // Image clear must be valid
     VideoCore::Image& image1 = texture_cache.GetImage(image1_id);
-    if (image1.info.guest_size != buf1.GetSize() || image1.info.num_bits != buf1_bpp ||
+    if ((!one_layer && image1.info.guest_size != buf1.GetSize()) || image1.info.num_bits != buf1_bpp ||
         image1.info.props.is_depth) {
         return false;
     }
@@ -2083,14 +2542,11 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     const vk::ClearValue clear = {
         .color = {.float32 = std::array<float, 4>{values[0], values[1], values[2], values[3]}},
     };
-    const VideoCore::SubresourceRange range = {
-        .base =
-            {
-                .level = 0,
-                .layer = 0,
-            },
-        .extent = image1.info.resources,
-    };
+    const VideoCore::SubresourceRange range =
+        one_layer ? VideoCore::SubresourceRange{.base = {.level = 0, .layer = layer},
+                                                .extent = {.levels = 1, .layers = 1}}
+                  : VideoCore::SubresourceRange{.base = {.level = 0, .layer = 0},
+                                                .extent = image1.info.resources};
     runtime.ClearImage(&image1, range, clear);
     return true;
 }
@@ -2102,6 +2558,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
     for (u32 buffer_index = 0; buffer_index < stage.buffers.size(); ++buffer_index) {
         const auto& desc = stage.buffers[buffer_index];
         const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, buffer_index) : nullptr;
+        // Recheck on the recording thread, after previous packets have run.
+        // A guest range can alias GPU writes missed by the stage A prediction.
+        if (ring && !desc.IsSpecial() && buffer_cache.IsRegionGpuModified(ring->address, ring->size)) {
+            TraceRingBypass("late", stage.pgm_hash, ring->size);
+            ring = nullptr;
+        }
         if (ring) {
             // Copied by the GPU command thread into the constant ring (read-only).
             if (!desc.IsSpecial()) {
@@ -2210,6 +2672,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 }
                 push_data.AddOffset(binding.buffer, adjust);
                 buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
+                VideoCore::BindingMoves::StorageSlot(bound_buffers.size(),buffer_infos.size()-1);
                 bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
                 if (desc.is_written) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.
@@ -2274,8 +2737,26 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                               Shader::Backend::Bindings& binding, u32& write_index,
                               bool& barrier, bool on_helper) {
     const u32 first_image_idx = image_infos.size();
+    // The same texture set validation applies even when the scanner did not prepare
+    // a draw. Like bbport 0.7, derive the texture descriptors and hashes here once.
+    // Sampler and buffer lookup must still see the real prepared stage, if any.
+    std::array<AmdGpu::Image,TextureSet::MaxImages> localImages;
+    std::array<u64,TextureSet::MaxImages> localHashes;
+    PreparedStage local{};
+    const auto* images=prepared;
+    if(!prepared && !on_helper && !stage.images.empty() &&
+       stage.images.size()<=TextureSet::MaxImages && XsPrep::Mode()!=0 &&
+       !BbToggle::Disabled(BbToggle::TextureSetMemo) && !FrameCapture::Active()) {
+        for(u32 i=0;i<stage.images.size();++i) {
+            localImages[i]=stage.images[i].GetSharp(stage);
+            localHashes[i]=ImageDescHash(localImages[i],stage.images[i]);
+        }
+        local.image_sharps=localImages.data();
+        local.image_hashes=localHashes.data();
+        images=&local;
+    }
     TextureSet* set_slot = nullptr;
-    if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
+    if (!on_helper && BindTexturesFromSet(stage, images, first_image_idx, barrier, set_slot)) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
             auto& set_write = set_writes[write_index++];
@@ -2308,7 +2789,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     for (u32 image_index = 0; image_index < stage.images.size(); ++image_index) {
         const auto& image_desc = stage.images[image_index];
         const auto tsharp =
-            prepared ? prepared->image_sharps[image_index] : image_desc.GetSharp(stage);
+            images ? images->image_sharps[image_index] : image_desc.GetSharp(stage);
         // bbport: a hash lookup per texture per draw for a diagnostic only.
         static const bool warn_meta = std::getenv("BB_WARN_META_TEXTURE") != nullptr;
         if (warn_meta && texture_cache.IsMeta(tsharp.Address())) {
@@ -2350,7 +2831,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                                      mip_fallback_mode == Shader::MipStorageFallbackMode::None;
 
         auto& desc_entry =
-            prepared ? CachedImageDescEntry(tsharp, image_desc, prepared->image_hashes[image_index])
+            images ? CachedImageDescEntry(tsharp, image_desc, images->image_hashes[image_index])
                      : CachedImageDescEntry(tsharp, image_desc);
         // BB_SCENE_DEBUG: proxied scene targets this binding reads at the native size, and why.
         const auto debug_native = [&](const VideoCore::Image& image) {
@@ -2520,7 +3001,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             if (set_ok && binding_index < resolved.size()) {
                 resolved[binding_index] = {image_id, *image_view.image_view, image.backing,
                                            desc.view_info.range};
-                set_ok = !is_storage && !binding.force_general && !binding.is_target;
+                // audit 2026-12-05: a twin view is refreshed in FindView only; such a set is not remembered
+                set_ok = !is_storage && !binding.force_general && !binding.is_target &&
+                         !VideoCore::BbIsTwinView(VkImageView(*image_view.image_view));
             }
         }
     }
@@ -3714,8 +4197,9 @@ void Rasterizer::NoteFrameStart() {
         profiler->BeginFrame();
     }
     const u64 frame = BbStats::gpu_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+    XsPrep::Train(frame);
     // BB_BUFFER_STATS=1: how many earlier frames the GPU has not finished when the GPU thread
-    // starts a frame — the lag that decides whether guest memory can be read in place.
+    // starts a frame â€” the lag that decides whether guest memory can be read in place.
     static const bool stats = [] {
         const char* value = std::getenv("BB_BUFFER_STATS");
         return value && value[0] == '1';

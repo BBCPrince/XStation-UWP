@@ -10,7 +10,29 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include <chrono>
+#include "bb_cache_id.h"
+#include "bb_port_fixes.h" // ports 2026-12-08
+thread_local bool xs_recipe_decoding = false;
+extern thread_local bool g_cache_load_throws; // assert.cpp, audit 2026-12-05
 #include <cstdio>
+#include "trace445.h"
+#include "layout446.h"
+namespace Trace445 {
+thread_local State t;
+}
+extern "C" void xs_dump445() noexcept {
+    // Called only from the existing warm-up fault handler, before exiting.
+    auto& t=Trace445::t;
+    t.dump(stderr);
+    // The exported driver log survives a subsequent startup.
+    const char* dir=std::getenv("BB_GPU_USER_DIR");
+    if(!dir || !*dir)return;
+    char path[2048];
+    int len=std::snprintf(path,sizeof(path),"%s\\dzn-pipelines.log",dir);
+    if(len>0 && size_t(len)<sizeof(path)) {
+        if(auto* f=std::fopen(path,"ab")) {t.dump(f);std::fclose(f);}
+    }
+}
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
@@ -19,7 +41,18 @@ static constexpr u32 ShaderMetaVersion = 10u; // Demote capability in the shader
 static constexpr u32 PipelineKeyVersion = 9u; // Null buffer specialization and auxiliary geometry
 } // namespace Serialization
 
+#include <cwchar>
+#include <filesystem>
+#include <iterator>
+#include <string>
+// audit round 3: read by the fault handler (probe.c) while the warm-up runs
+extern "C" {
+volatile int bb_warmup_active = 0;
+wchar_t bb_warmup_uuid_path[1024] = {};
+}
+
 namespace Vulkan {
+std::filesystem::path BbPipelineCacheDir(); // vk_pipeline_cache.cpp, audit round 3
 
 void RegisterPipelineData(const ComputePipelineKey& key,
                           ComputePipeline::SerializationSupport& sdata) {
@@ -93,6 +126,40 @@ void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx)
                                        std::move(spv));
 }
 
+// audit round 3: whether the saved metadata at this permutation holds the same specialization (then the number
+// is this variant's own and may be written again). One that cannot load (other versions, damaged) counts as same.
+bool BbSavedSpecMatches(u64 perm_hash, const Shader::StageSpecialization& spec) {
+    std::vector<u8> data;
+    Storage::DataBase::Instance().Load(Storage::BlobType::ShaderMeta, fmt::format("{:#018x}", perm_hash), data);
+    if (data.empty()) {
+        return true;
+    }
+    const bool throws = g_cache_load_throws;
+    g_cache_load_throws = true;
+    bool same = true;
+    try {
+        Serialization::Archive ar{std::move(data)};
+        Serialization::Reader meta{ar};
+        u32 meta_version{}, binary_version{};
+        meta.Read(meta_version);
+        meta.Read(binary_version);
+        if (meta_version == Serialization::ShaderMetaVersion && binary_version == Serialization::ShaderBinaryVersion) {
+            u64 saved_hash{};
+            size_t saved_idx{};
+            meta.Read(saved_hash);
+            meta.Read(saved_idx);
+            Shader::StageSpecialization saved{};
+            saved.info = spec.info;
+            saved.Deserialize(ar);
+            same = spec == saved;
+        }
+    } catch (const std::exception&) {
+        same = true;
+    }
+    g_cache_load_throws = throws;
+    return same;
+}
+
 bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
                     std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
                     Shader::StageSpecialization& spec, size_t& perm_idx) {
@@ -123,7 +190,11 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
         return false;
     }
 
-    fetch_shader_data = spec.fetch_shader_data;
+    // ports 2026-12-08 (Supermedo 1.9.8.5): only a stage with a fetch shader sets it, as the run-time path does.
+    // The geometry stage loads after the vertex stage and has none: it cleared the vertex stage's.
+    if (spec.fetch_shader_data || !BbPortFixes::VertexZero()) {
+        fetch_shader_data = spec.fetch_shader_data;
+    }
     return true;
 }
 
@@ -150,6 +221,7 @@ bool ComputePipeline::SerializationSupport::Deserialize(Serialization::Archive& 
 
 bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
     compute_key.Deserialize(ar);
+    Trace445::t.log.add("compute key=%016llx\n",(unsigned long long)compute_key.value);
 
     ComputePipeline::SerializationSupport sdata{};
     sdata.Deserialize(ar);
@@ -226,6 +298,7 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
 
 bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
     sel.graphics_key.Deserialize(ar);
+    Trace445::t.log.add("graphics key=%016llx motion=%d\n",(unsigned long long)std::hash<GraphicsPipelineKey>{}(sel.graphics_key),int(sel.graphics_key.motion_vectors));
 
     // bbport: motion-vector pipelines are never preloaded. Their vertex shader embeds session-
     // local buffer addresses (see LoadShaderMeta), and the shader metadata is stored once per
@@ -250,7 +323,9 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
         std::vector<u8> meta_blob;
         Storage::DataBase::Instance().Load(Storage::BlobType::ShaderMeta,
                                            fmt::format("{:#018x}", hash), meta_blob);
+        Trace445::t.log.add("metadata slot=%u key=%016llx bytes=%zu\n",unsigned(stage_idx),(unsigned long long)hash,meta_blob.size());
         if (meta_blob.empty()) {
+            Trace445::t.log.add("rejected=missing_meta\n");
             return false;
         }
 
@@ -285,7 +360,10 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
     Shader::StageSpecialization spec{};
     spec.info = &program->info;
     size_t perm_idx{};
+    auto& trace=Trace445::t;
+    trace.log.add("decode slot=%zu\n",stage);
     if (!LoadShaderMeta(ar, program->info, sel.fetch_shader, spec, perm_idx)) {
+        trace.log.add("rejected=metadata\n");
         return false;
     }
 
@@ -293,7 +371,42 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderBinary,
                                        fmt::format("{:#018x}_{}", program->info.pgm_hash, perm_idx),
                                        spv);
+    trace.log.add("shader slot=%zu program=%016llx perm=%zu sw_stage=%u buffers=%zu images=%zu samplers=%zu\n",stage,
+        (unsigned long long)program->info.pgm_hash,perm_idx,unsigned(program->info.sw_stage),size_t(program->info.buffers.size()),
+        size_t(program->info.images.size()),size_t(program->info.samplers.size()));
+    trace.shader(stage,spv.data(),spv.size());
     if (spv.empty()) {
+        trace.log.add("rejected=missing_spv\n");
+        return false;
+    }
+
+    // The same permutation index may denote a different binding base on another cache.
+    // Count in layout order, including descriptor array spans, just like BuildDescSetLayout.
+    auto bindingEnd = [](const Shader::Info& s, u32 at) {
+        at += u32(s.buffers.size() + s.samplers.size());
+        for (const auto& im : s.images) at += im.NumBindings(s);
+        return at;
+    };
+    u32 first = 0;
+    for (size_t i = 0; i < stage; ++i)
+        if (sel.infos[i]) first = bindingEnd(*sel.infos[i], first);
+    const auto& info = program->info;
+    const auto end = bindingEnd(info, first);
+    const auto validBinding = [&](u32 b) {
+        if (b < first || b >= end) return false;
+        u32 pos = first + u32(info.buffers.size());
+        if (b < pos) return true;
+        for (const auto& im : info.images) {
+            if (b == pos) return true;
+            pos += im.NumBindings(info);
+        }
+        return b >= pos;
+    };
+    if ((end != first && spec.start.unified != first) ||
+        !Warm446::accepts(std::span<const u32>{spv}, validBinding)) {
+        std::fprintf(stderr,"XsGuard446 rejected=%s slot=%zu expected=%u..%u saved_start=%u\n",
+                     trace.file,stage,first,end,unsigned(spec.start.unified));
+        trace.log.add("rejected=binding_layout\n");
         return false;
     }
 
@@ -314,12 +427,14 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             // left to compile at runtime.
             const auto idx = std::distance(it_pgm.value()->modules.begin(), it);
             if (perm_idx != idx) {
+                trace.log.add("rejected=permutation actual=%zu\n",size_t(idx));
                 LOG_WARNING(Render_Vulkan,
                             "Cached permutation {} of {}_{:x} conflicts with index {}, skipping "
                             "preload",
                             perm_idx, program->info.hw_stage, program->info.pgm_hash, idx);
                 return false;
             }
+            trace.log.add("module=reused\n");
             module = it->module;
         } else {
             module = CompileSPV(spv, instance.GetDevice());
@@ -332,6 +447,8 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 
     sel.infos[stage] = &it_pgm.value()->info;
     sel.modules[stage] = module;
+    trace.saveStage(stage);
+    trace.log.add("loaded slot=%zu module=%d\n",stage,int(bool(module)));
 
     return true;
 }
@@ -345,7 +462,8 @@ void PipelineCache::WarmUp() {
     Storage::DataBase::Instance().Open();
 
     // Serialized shaders are local to this driver/GPU and renderer profile.
-    const auto uuid = instance.GetPipelineCacheUUID();
+    const auto uuid = BB_CACHE_ID(instance, sizeof(Shader::Profile)); // audit 2026-12-05: not the driver file time
+    static_assert(Serialization::PipelineKeyVersion == 9u, "update BB_CACHE_ID (bb_cache_id.h)");
     std::vector<u8> cached_uuid;
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderProfile, "driver_uuid", cached_uuid);
     const std::vector<u8> current_uuid(uuid.begin(), uuid.end());
@@ -393,20 +511,36 @@ void PipelineCache::WarmUp() {
     }
 
     std::printf("Pipeline cache: startup warmup beginning\n");
+    if (const auto dir = BbPipelineCacheDir(); !dir.empty()) { // audit round 3
+        const std::wstring path = (dir / "driver_uuid.bin").wstring();
+        if (path.size() < std::size(bb_warmup_uuid_path)) {
+            std::wmemcpy(bb_warmup_uuid_path, path.c_str(), path.size() + 1);
+            bb_warmup_active = 1;
+        }
+    }
     std::fflush(stdout);
     u32 num_pipelines{};
     u32 num_total_pipelines{};
+    u32 damaged_files{};
 
     Storage::DataBase::Instance().ForEachBlob(
         Storage::BlobType::PipelineKey, [&](std::vector<u8>&& data) {
+            // Rejection can leave partial state. Do not inherit it on the next entry.
+            sel.infos.fill(nullptr);
+            sel.modules.fill(nullptr);
+            sel.fetch_shader.reset();
             ++num_total_pipelines;
+            auto& trace=Trace445::t;
+            trace.begin(num_total_pipelines,data.data(),data.size());
 
             Serialization::Archive ar{std::move(data)};
             Serialization::Reader pldata{ar};
 
             u32 version{};
             pldata.Read(version);
+            trace.log.add("cache_version=%u\n",version);
             if (version != Serialization::PipelineKeyVersion) {
+                trace.finish(false);
                 return;
             }
 
@@ -414,23 +548,44 @@ void PipelineCache::WarmUp() {
             pldata.Read(is_compute);
 
             bool result{};
-            if (is_compute) {
-                result = LoadComputePipeline(ar);
-            } else {
-                result = LoadGraphicsPipeline(ar);
+            g_cache_load_throws = true; // audit 2026-12-05: a damaged file skips its pipeline
+            try {
+                if (is_compute) {
+                    result = LoadComputePipeline(ar);
+                } else {
+                    result = LoadGraphicsPipeline(ar);
+                }
+            } catch (const std::exception&) {
+                trace.log.add("rejected=decode_exception\n");
+                result = false;
+                ++damaged_files;
             }
+            g_cache_load_throws = false;
 
+            trace.finish(result);
             if (result) {
                 ++num_pipelines;
             }
         });
 
+    sel.infos.fill(nullptr);
+    sel.modules.fill(nullptr);
+    sel.fetch_shader.reset();
+    bb_warmup_active = 0; // audit round 3
+    std::fprintf(stderr,"XsWarm445 complete entries=%u loaded=%u rejected=%u mismatched_slots=%u\n",
+                 num_total_pipelines,num_pipelines,Trace445::t.rejects,Trace445::t.mismatches);
+    std::fflush(stderr);
     LOG_INFO(Render, "Preloaded {} pipelines", num_pipelines);
     if (num_total_pipelines > num_pipelines) {
         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
                     num_total_pipelines - num_pipelines);
     }
 
+    if (damaged_files) {
+        // audit 2026-12-05: next start rebuilds the cache (the recipe runs when the id differs)
+        Storage::DataBase::Instance().Save(Storage::BlobType::ShaderProfile, "driver_uuid", std::vector<u8>(16, 0));
+        std::printf("Pipeline cache: %u damaged files skipped; the cache is rebuilt at the next start\n", damaged_files);
+    }
     Storage::DataBase::Instance().FinishPreload();
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - warmup_start).count();
@@ -498,9 +653,10 @@ bool PersistentSrtInfo::Deserialize(Serialization::Archive& ar) {
     Serialization::Reader srt{ar};
 
     srt.Read(this, sizeof(*this));
+    walker_func = nullptr;
 
     if (walker_func_size) {
-        walker_func = RegisterWalkerCode(ar.CurrPtr(), walker_func_size);
+        if (!xs_recipe_decoding) walker_func = RegisterWalkerCode(ar.CurrPtr(), walker_func_size);
         ar.Advance(walker_func_size);
     }
 

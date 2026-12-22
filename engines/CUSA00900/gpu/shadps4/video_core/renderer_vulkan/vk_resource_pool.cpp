@@ -110,7 +110,9 @@ DescriptorHeap::DescriptorHeap(const Instance& instance, Semaphore* work_semapho
     CreateDescriptorPool();
 }
 
+namespace Draw485 { void Release(DescriptorHeap*); }
 DescriptorHeap::~DescriptorHeap() {
+    Draw485::Release(this);
     device.destroyDescriptorPool(curr_pool);
     for (const auto [pool, tick] : pending_pools) {
         work_semaphore->Wait(tick);

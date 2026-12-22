@@ -49,7 +49,7 @@ Its license is in `source/third_party/miniz/LICENSE`.
 - Earlier bbport work by deadinside28 and contributors: https://github.com/deadinside28/bloodborne_pc
 - shadPS4 contributors: https://github.com/shadps4-emu/shadPS4
 
-The cited port projects retain their own upstream attribution. XStation's local UWP host was adapted through the Bloodborne and TLOU host projects, and the native compiler-cache integration through the local Spider-Man project. These local adaptations are not represented as unmodified upstream code. See `provenance.json` for the verified local chain and its limits. XStation modifications were made in November 2026; Git history records the changes in this repository.
+The cited port projects retain their own upstream attribution. XStation's local UWP host was adapted through the Bloodborne and TLOU host projects, and the native compiler-cache integration through the local Spider-Man project. These local adaptations are not represented as unmodified upstream code. See `provenance.json` for the verified local chain and its limits. XStation modifications were made in November and December 2026; Git history records the changes in this repository.
 
 ## Runtime source snapshots and graphics components
 
@@ -71,3 +71,40 @@ A binary release must include the applicable dependency notices and satisfy the 
 PlayStation, PS4, Xbox and the game titles named in the code and notes are trademarks of their
 owners. XStation is not affiliated with or endorsed by Sony Interactive Entertainment, Microsoft or
 any game publisher.
+
+## zlib-ng 2.3.3
+
+The Bloodborne runtime uses [zlib-ng](https://github.com/zlib-ng/zlib-ng/tree/2.3.3). See the [license](engines/CUSA00900/licenses/zlib-ng.md).
+
+## LZ4
+
+The Bloodborne runtime uses [LZ4](https://github.com/lz4/lz4) for memory compression.
+
+```
+Copyright (C) 2011-2023, Yann Collet.
+
+   BSD 2-Clause License (http://www.opensource.org/licenses/bsd-license.php)
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are
+   met:
+
+       * Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+       * Redistributions in binary form must reproduce the above
+   copyright notice, this list of conditions and the following disclaimer
+   in the documentation and/or other materials provided with the
+   distribution.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+   "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+   LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+   A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+   OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+   SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+   LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+   DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+   THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+   (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```

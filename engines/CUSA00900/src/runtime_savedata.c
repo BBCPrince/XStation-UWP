@@ -120,10 +120,23 @@ static int valid_name(const char *name, size_t max) {
     for (size_t i=0;i<n;++i) if (name[i]=='/' || name[i]=='\\' || (name[i]=='.' && (i==0 || name[i-1]=='.'))) return 0;
     return 1;
 }
+#ifdef _WIN32
+__declspec(dllimport) int __stdcall MoveFileExA(const char *, const char *, unsigned long); /* no windows.h here */
+#endif
 static void write_param(const char *meta, const Param *p) {
-    char path[700]; snprintf(path,sizeof(path),"%s/param.bin",meta);
-    FILE *f=fopen(path,"wb");
-    if (f) { Param copy=*p; copy.mtime=time(NULL); fwrite(&copy,sizeof(copy),1,f); fclose(f); }
+    /* audit 2026-12-05: written beside param.bin and moved over it (was rewritten in place) */
+    char path[700], tmp[720]; snprintf(path,sizeof(path),"%s/param.bin",meta); snprintf(tmp,sizeof(tmp),"%s.tmp",path);
+    FILE *f=fopen(tmp,"wb");
+    if (!f) return;
+    Param copy=*p; copy.mtime=time(NULL);
+    const int ok=fwrite(&copy,sizeof(copy),1,f)==1;
+    if (fclose(f)==0 && ok) {
+#ifdef _WIN32
+        if (!MoveFileExA(tmp,path,0x1|0x8 /* REPLACE_EXISTING|WRITE_THROUGH */)) remove(tmp);
+#else
+        if (rename(tmp,path)) remove(tmp);
+#endif
+    } else remove(tmp);
 }
 static int read_param(const char *meta, Param *p) {
     char path[700]; snprintf(path,sizeof(path),"%s/param.bin",meta);
@@ -236,6 +249,7 @@ bad:
     pthread_mutex_unlock(&lock);
     return ERR_PARAMETER;
 }
+void runtime_memory_pager_pin(const void *buffer, uint64_t size, int delta); /* audit 2026-12-05 */
 static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (!icon || !icon->buffer) return ERR_PARAMETER;
@@ -245,7 +259,11 @@ static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
     if (slot>=0) {
         char path[700]; snprintf(path,sizeof(path),"%s/icon0.png",slots[slot].meta);
         FILE *f=fopen(path,"wb");
+        /* audit 2026-12-05: the guest buffer stays in memory while the system writes it (as memory_io) */
+        runtime_memory_pager_pin(icon->buffer,icon->data_size,1);
+        for (uint64_t at=0; at<icon->data_size; at+=4096) { volatile unsigned char *b=(volatile unsigned char *)icon->buffer+at; *b=*b; }
         r=f && fwrite(icon->buffer,1,icon->data_size,f)==icon->data_size ? 0 : ERR_INTERNAL;
+        runtime_memory_pager_pin(icon->buffer,icon->data_size,-1);
         if (f) fclose(f);
     }
     pthread_mutex_unlock(&lock);
@@ -372,4 +390,3 @@ static const RuntimeExport exports[]={
 };
 uintptr_t runtime_savedata_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
 void runtime_savedata_report(void) { printf("Runtime: save data mounts=%zu, memory writes=%zu\n",mounts_done,memory_writes); }
-

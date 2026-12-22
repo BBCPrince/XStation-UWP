@@ -28,7 +28,14 @@
 #include <magic_enum/magic_enum.hpp>
 #include <vk_mem_alloc.h>
 
+#include <vulkan/vulkan_format_traits.hpp>
+namespace Vulkan::RowUpload {
+int Mode();
+void Note(u32 rows, u32 saved, u64 padding);
+}
+
 namespace VideoCore {
+#include "upload_pitch_spv.h"
 
 struct TilingInfo {
     u32 bank_swizzle;
@@ -36,6 +43,99 @@ struct TilingInfo {
     u32 num_mips;
     std::array<ImageInfo::MipInfo, 16> mips;
 };
+
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Keep guest addressing, mip indexing and dispatch dimensions unchanged.
+// Only the linear result is padded. The original method remains compact.
+struct LinearUpload {
+    TilingInfo original;
+    std::array<u32, 16> extra_base;
+    std::array<u32, 16> extra_pitch;
+};
+static_assert(offsetof(LinearUpload, extra_base) == 268);
+static_assert(offsetof(LinearUpload, extra_pitch) == 332);
+static_assert(sizeof(LinearUpload) == 396);
+
+static bool HasPaddedKernel(u32 bits) {
+    return (bits == 32 || bits == 64 || bits == 128) && (Vulkan::RowUpload::Mode() & 1);
+}
+
+static u64 SetUploadPitch(LinearUpload& data, const ImageInfo& info,
+                          std::span<vk::BufferImageCopy> copies) {
+    const auto& src = data.original;
+    const u64 original = info.guest_size;
+    if (copies.empty() || !info.props.is_tiled || info.props.is_volume || info.num_samples != 1 ||
+        src.num_slices != 1 || !src.num_mips || src.num_mips > 16 || copies.size() > src.num_mips ||
+        original > 32u * 1024 * 1024 || info.pixel_format == vk::Format::eUndefined) {
+        return original;
+    }
+    const auto block = vk::blockExtent(info.pixel_format);
+    const u32 w = info.props.is_block ? 4 : 1;
+    const u32 bytes = info.num_bits / 8;
+    if (block[0] != w || block[1] != w || block[2] != 1 ||
+        vk::blockSize(info.pixel_format) != bytes || original % (64 * bytes)) {
+        return original;
+    }
+
+    // Mips omitted by a hash match or host_skip still consume space. Match the
+    // copies by guest offset, never by their potentially shifted mip number.
+    const auto align = [](u64 v, u64 n) { return (v + n - 1) & ~(n - 1); };
+    u64 cursor = 0, padded = 0;
+    u32 next = 0, rows = 0, saved = 0;
+    std::array<u32, 16> indices{};
+    for (u32 i = 0; i < src.num_mips; ++i) {
+        const auto& m = src.mips[i];
+        if (m.offset != cursor || !m.pitch || !m.height || m.pitch > 32768 ||
+            m.height > 32768 || m.size != u64(m.pitch) * m.height * bytes) {
+            return original;
+        }
+        const u32 stride = m.pitch * bytes;
+        if (next < copies.size() && copies[next].bufferOffset == cursor) {
+            const auto& c = copies[next];
+            if (c.imageSubresource.layerCount != 1 || c.imageSubresource.baseArrayLayer != 0 ||
+                c.imageSubresource.aspectMask != vk::ImageAspectFlagBits::eColor ||
+                c.imageExtent.depth != 1 || c.imageOffset.x || c.imageOffset.y || c.imageOffset.z ||
+                !c.imageExtent.width || !c.imageExtent.height || c.bufferRowLength != m.pitch * w ||
+                c.bufferImageHeight != m.height * w || c.imageExtent.width > c.bufferRowLength ||
+                c.imageExtent.height > c.bufferImageHeight) {
+                return original;
+            }
+            indices[next++] = i;
+            if (stride % 256 || cursor % 512) {
+                const u32 n = (c.imageExtent.height + w - 1) / w;
+                rows += n;
+                saved += n - 1;
+            }
+        }
+        cursor += m.size;
+        if (cursor > original) return original;
+        padded = align(padded, 512) + align(stride, 256) * m.height;
+    }
+    if (cursor != original || next != copies.size() || saved < 1 ||
+        padded > original + 256 * 1024 || padded > 32u * 1024 * 1024) {
+        return original;
+    }
+
+    // All checks succeeded. Commit the new layout to the shader and copies together.
+    u64 pos = 0;
+    for (u32 i = 0; i < src.num_mips; ++i) {
+        const auto& m = src.mips[i];
+        pos = align(pos, 512);
+        const u32 pitch = u32(align(m.pitch * bytes, 256)) / bytes;
+        data.extra_base[i] = u32((pos - m.offset) / bytes);
+        data.extra_pitch[i] = pitch - m.pitch;
+        pos += u64(pitch) * m.height * bytes;
+    }
+    for (u32 i = 0; i < next; ++i) {
+        const u32 level = indices[i];
+        copies[i].bufferOffset += u64(data.extra_base[level]) * bytes;
+        copies[i].bufferRowLength += data.extra_pitch[level] * w;
+    }
+    if (Vulkan::RowUpload::Mode() & 2) {
+        Vulkan::RowUpload::Note(rows, saved, padded - original);
+    }
+    return padded;
+}
 
 TileManager::TileManager(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                          Vulkan::Runtime& runtime_, StreamBuffer& stream_buffer_)
@@ -160,6 +260,13 @@ vk::Pipeline TileManager::GetTilingPipeline(const ImageInfo& info, bool is_tiler
         UNREACHABLE_MSG("Unsupported tiling pixel width {}", info.num_bits);
     }
 
+    if (!is_tiler && HasPaddedKernel(info.num_bits)) {
+        switch (info.num_bits) {
+        case 32: code = is_macro ? std::span<const u32>{UploadPitch32_1} : std::span<const u32>{UploadPitch32_0}; break;
+        case 64: code = is_macro ? std::span<const u32>{UploadPitch64_1} : std::span<const u32>{UploadPitch64_0}; break;
+        case 128: code = is_macro ? std::span<const u32>{UploadPitch128_1} : std::span<const u32>{UploadPitch128_0}; break;
+        }
+    }
     const auto module = Vulkan::CompileSPV(code, device);
     static constexpr auto spec_entries = [] {
         std::array<vk::SpecializationMapEntry, 12> entries{};
@@ -255,11 +362,18 @@ void TileManager::RecordTilingDispatch(vk::Pipeline pipeline, const vk::Descript
 
 std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* in_buffer,
                                                        u64 in_offset, const ImageInfo& info) {
+    return DetileUpload(in_buffer, in_offset, info, {});
+}
+
+std::pair<const Buffer*, u64> TileManager::DetileUpload(const VideoCore::Buffer* in_buffer,
+                                                       u64 in_offset, const ImageInfo& info,
+                                                       std::span<vk::BufferImageCopy> copies) {
     if (!info.props.is_tiled) {
         return {in_buffer, in_offset};
     }
 
-    TilingInfo params{};
+    LinearUpload data{};
+    auto& params = data.original;
     params.bank_swizzle = info.bank_swizzle;
     params.num_slices = info.props.is_volume ? info.size.depth : info.resources.layers;
     params.num_mips = info.resources.levels;
@@ -272,13 +386,17 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
         }
     }
 
+    const bool pitched = HasPaddedKernel(info.num_bits);
+    const u64 output_size = pitched ? SetUploadPitch(data, info, copies) : info.guest_size;
+    const auto uniform_size = pitched ? sizeof(data) : sizeof(params);
     const vk::DescriptorBufferInfo params_buffer_info{
         .buffer = stream_buffer.Handle(),
-        .offset = stream_buffer.Copy(&params, sizeof(params), instance.UniformMinAlignment()),
-        .range = sizeof(params),
+        .offset = stream_buffer.Copy(&data, uniform_size, instance.UniformMinAlignment()),
+        .range = uniform_size,
     };
 
-    const auto staging = runtime.GetStagingPool().Request(info.guest_size, MemoryType::DeviceLocal);
+    const auto staging = runtime.GetStagingPool().Request(
+        output_size, MemoryType::DeviceLocal, pitched ? 512 : 0);
 
     scheduler.EndRendering();
     runtime.FlushBarriers();
@@ -291,14 +409,14 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
     const vk::DescriptorBufferInfo linear_buffer_info{
         .buffer = staging.buffer->Handle(),
         .offset = staging.offset,
-        .range = info.guest_size,
+        .range = output_size,
     };
     const auto dim_x = static_cast<u32>((info.guest_size / (info.num_bits / 8)) / 64);
     // bbport: recorded with copies of the descriptor infos (threaded recording).
     RecordTilingDispatch(GetTilingPipeline(info, false), tiled_buffer_info, linear_buffer_info,
                          params_buffer_info, dim_x);
 
-    runtime.AccessBuffer(staging.buffer, staging.offset, info.guest_size,
+    runtime.AccessBuffer(staging.buffer, staging.offset, output_size,
                          vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eShaderWrite);
 
