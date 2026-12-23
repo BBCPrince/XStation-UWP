@@ -1,7 +1,6 @@
 #pragma once
-// XStation (2026-12-22): tells at the next launch that a game crashed, and makes the short report the user may send.
-// The game keeps Titles\<id>\session.txt up to date while it runs. Only a session that was still "running", in front, on the
-// same console start counts as a crash (after a restart only with a crash record). Nothing is sent from here.
+// An unfinished session only tells us where to look for a fault. Offer a report
+// for a recorded exception or an explicit runtime failure. Sending is opt-in.
 #include <windows.h>
 #include <algorithm>
 #include <cstdio>
@@ -68,7 +67,9 @@ inline void Watch() { earlier = SetUnhandledExceptionFilter(Unhandled); }
 // ---- at the next launch ----
 struct Report {
     std::string game, version, code, memory, log;
-    bool Valid() const { return !game.empty() && !code.empty(); }
+    bool UnconfirmedExit() const { return code=="Closed without a crash record" ||
+        code=="Stopped by itself (result 0, error 0)"; }
+    bool Valid() const { return !game.empty() && !code.empty() && !UnconfirmedExit(); }
 };
 enum class Kind { None, Crash, Memory };
 
@@ -285,6 +286,7 @@ inline std::string RenderMode(const std::vector<std::string>& rows) {
 
 // Consume the marker once. Only read a bounded part of each current-session log.
 inline Kind Read(const std::wstring& title, const std::string& game, const std::string& version, Report& out) {
+    out={};
     std::string state,recordedVersion;
     long long boot=0,a=0,b=0,start=0;
     Tick stamp=0;
@@ -311,16 +313,19 @@ inline Kind Read(const std::wstring& title, const std::string& game, const std::
     if (!number && Has(e.reason,{"out_of_device_memory","out_of_host_memory","e_outofmemory","bad_alloc"}))
         return Kind::Memory;
 
-    out={};
+    // A forced close can leave "running" behind. Warnings, partial stacks and
+    // first-chance exceptions can all occur in a healthy game.
+    if (!number && !(state=="stopped" && (a!=0 || b!=0))) return Kind::None;
+
     out.game=Clean(game);
     out.version=std::regex_match(recordedVersion,std::regex(R"(\d{1,5}(\.\d{1,5}){3})"))?recordedVersion:version;
     if (number) {
         out.code=Hex(number);
         if (*Meaning(number)) out.code+=std::string(" ")+Meaning(number);
         if (!where.empty()) out.code+=" in "+where;
-    } else if (state=="stopped") {
+    } else {
         out.code="Stopped by itself (result "+std::to_string(a)+", error "+std::to_string(b)+")";
-    } else out.code="Closed without a crash record";
+    }
 
     out.memory="unknown";
     Tick newest=0,used=0,limit=0,peak=0;
@@ -386,6 +391,7 @@ inline Kind Read(const std::wstring& title, const std::string& game, const std::
 
 // A report that couldn't be sent waits here for the next launch.
 inline void Keep(const std::wstring& file, const Report& r) {
+    if (!r.Valid()) return;
     std::ofstream f(file, std::ios::trunc);
     f << r.game << '\n' << r.version << '\n' << r.code << '\n' << r.memory << '\n' << r.log;
 }
@@ -393,6 +399,12 @@ inline Report Kept(const std::wstring& file) {
     Report r;
     std::ifstream f(file);
     std::getline(f, r.game); std::getline(f, r.version); std::getline(f, r.code); std::getline(f, r.memory);
+    // A previous release could queue a marker-only report for a later retry.
+    if (r.UnconfirmedExit()) {
+        f.close();
+        DeleteFileW(file.c_str());
+        return {};
+    }
     for (std::string line; std::getline(f, line);) r.log += line + "\n";
     return r;
 }

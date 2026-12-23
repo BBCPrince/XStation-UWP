@@ -1858,7 +1858,7 @@ struct DashApp : ApplicationT<DashApp> {
                              L"With a USB drive, XStation looks in XStation\\Saves\\" + games[selected].id + L" on the drive.\n\n"
                              L"A or B  Close");
         } else if (confirmOpen && confirmKind == 11) {
-            detailsText.Text(to_hstring(report.game + " crashed last time. Send a crash report?\n\nThis is everything it sends:\n\n"
+            detailsText.Text(to_hstring(report.game + " stopped unexpectedly last time. Send a crash report?\n\nThis is everything it sends:\n\n"
                                         "Game: " + report.game + "\nXStation: " + report.version + "\nCrash: " + report.code +
                                         "\nMemory: " + report.memory + "\nLog:\n" + report.log +
                                         "\nSaves, folder names and network addresses are left out. Only the maker of XStation can read it.\n\n"
