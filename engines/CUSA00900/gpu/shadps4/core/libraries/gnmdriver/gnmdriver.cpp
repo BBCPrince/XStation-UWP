@@ -1694,10 +1694,22 @@ s32 PS4_SYSV_ABI sceGnmSetLsShader(u32* cmdbuf, u32 size, const u32* ls_regs, u3
     return ORBIS_OK;
 }
 
+// A missing Bloodborne pixel shader payload can reach GNM as nullptr + 8.
+// Use the same command packet as an explicit unbind. Other non-null addresses
+// in the reserved low 64 KiB are invalid and must not touch the command buffer.
+static bool ValidatePixelRegisters(const u32*& regs) {
+    const auto address = reinterpret_cast<std::uintptr_t>(regs);
+    if (address == 8) {
+        regs = nullptr;
+        return true;
+    }
+    return !regs || address >= 0x10000;
+}
+
 s32 PS4_SYSV_ABI sceGnmSetPsShader(u32* cmdbuf, u32 size, const u32* ps_regs) {
     LOG_TRACE(Lib_GnmDriver, "called");
 
-    if (!cmdbuf || size <= 0x27) {
+    if (!cmdbuf || size <= 0x27 || !ValidatePixelRegisters(ps_regs)) {
         return -1;
     }
     if (!ps_regs) {
@@ -1734,7 +1746,7 @@ s32 PS4_SYSV_ABI sceGnmSetPsShader(u32* cmdbuf, u32 size, const u32* ps_regs) {
 s32 PS4_SYSV_ABI sceGnmSetPsShader350(u32* cmdbuf, u32 size, const u32* ps_regs) {
     LOG_TRACE(Lib_GnmDriver, "called");
 
-    if (!cmdbuf || size <= 0x27) {
+    if (!cmdbuf || size <= 0x27 || !ValidatePixelRegisters(ps_regs)) {
         return -1;
     }
     if (!ps_regs) {
@@ -2480,7 +2492,7 @@ int PS4_SYSV_ABI sceGnmUpdateHsShader(u32* cmdbuf, u32 size, const u32* hs_regs,
 s32 PS4_SYSV_ABI sceGnmUpdatePsShader(u32* cmdbuf, u32 size, const u32* ps_regs) {
     LOG_TRACE(Lib_GnmDriver, "called");
 
-    if (!cmdbuf || size <= 0x27) {
+    if (!cmdbuf || size <= 0x27 || !ValidatePixelRegisters(ps_regs)) {
         return -1;
     }
     if (!ps_regs) {
@@ -2523,7 +2535,7 @@ s32 PS4_SYSV_ABI sceGnmUpdatePsShader(u32* cmdbuf, u32 size, const u32* ps_regs)
 s32 PS4_SYSV_ABI sceGnmUpdatePsShader350(u32* cmdbuf, u32 size, const u32* ps_regs) {
     LOG_TRACE(Lib_GnmDriver, "called");
 
-    if (!cmdbuf || size <= 0x27) {
+    if (!cmdbuf || size <= 0x27 || !ValidatePixelRegisters(ps_regs)) {
         return -1;
     }
     if (!ps_regs) {

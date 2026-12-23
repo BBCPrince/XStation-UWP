@@ -177,6 +177,24 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     fatal_thread=GetCurrentThreadId();
+    /* This handler terminates directly, so the launcher's unhandled filter
+     * may never run. Flush a bounded record before the expensive dumps. */
+    {
+        extern volatile int bb_warmup_active;
+        extern int xs_pixel_misses(unsigned *, unsigned *);
+        const EXCEPTION_RECORD *e=info->ExceptionRecord;
+        const int av=e->ExceptionCode==EXCEPTION_ACCESS_VIOLATION && e->NumberParameters>=2;
+        const ULONG_PTR addr=av ? e->ExceptionInformation[1] : 0;
+        unsigned cached=0,direct=0;
+        const int guard=xs_pixel_misses(&cached,&direct);
+        char site[MAX_PATH+64];
+        describe_address(site,sizeof(site),(uintptr_t)info->ContextRecord->Rip);
+        fprintf(stderr,"XsFatal1 code=%08lx op=%u low=%u tick=%llu warm=%d guard=%d cached=%u direct=%u at=%s\n",
+                e->ExceptionCode,av ? (unsigned)e->ExceptionInformation[0] : 99u,
+                av && addr<65536 ? (unsigned)addr : 65536u,
+                (unsigned long long)GetTickCount64(),bb_warmup_active!=0,guard,cached,direct,site);
+        fflush(stderr);
+    }
     { /* audit round 3: a crash in the pipeline cache warm-up rebuilds the cache at the next start */
         extern volatile int bb_warmup_active; extern wchar_t bb_warmup_uuid_path[];
         if (bb_warmup_active && bb_warmup_uuid_path[0]) {
@@ -212,6 +230,10 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
     if(lookup && unwind) {
         CONTEXT cursor=*c;
         for(unsigned depth=0;depth<32 && cursor.Rip;++depth) {
+            if (image && cursor.Rip-(uintptr_t)image<0x20000000) {
+                fprintf(stderr,"XsGuest1 offset=%llx\n",(unsigned long long)(cursor.Rip-(uintptr_t)image));
+                break;
+            }
             HMODULE owner=NULL;
             if(!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                   (LPCSTR)(uintptr_t)cursor.Rip,&owner))break;
@@ -232,6 +254,7 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
             if(cursor.Rsp<=old_sp || cursor.Rsp-old_sp>16*1024*1024)break;
         }
     }
+    fflush(stderr);
     extern void runtime_memory_dump_touch_history(void);
     runtime_memory_dump_touch_history();
     if (gpu_enabled) bbgpu_dump_guest_writes(info);

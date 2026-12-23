@@ -27,9 +27,25 @@ extern void bb_drain_hitch_captures(void);
 extern void bb_report_copy_overlaps(void);
 extern void xs478_init(const char*);
 extern void xs478_drain(void);
+extern int xs_pixel_misses(unsigned *, unsigned *);
 static DWORD WINAPI audit_log_flusher(LPVOID unused) {
     (void)unused;
-    for (;;) { Sleep(1000); bb_drain_hitch_captures(); bb_report_copy_overlaps(); xs478_drain(); fflush(stdout); fflush(stderr); }
+    unsigned lastCached=0,lastDirect=0;
+    for (;;) {
+        Sleep(1000);
+        bb_drain_hitch_captures();
+        bb_report_copy_overlaps();
+        xs478_drain();
+        unsigned cached=0,direct=0;
+        if (xs_pixel_misses(&cached,&direct) && (cached!=lastCached || direct!=lastDirect)) {
+            fprintf(stderr,"XsPixel1 tick=%llu cached=%u direct=%u\n",
+                    (unsigned long long)GetTickCount64(),cached,direct);
+            lastCached=cached;
+            lastDirect=direct;
+        }
+        fflush(stdout);
+        fflush(stderr);
+    }
     return 0;
 }
 
@@ -382,6 +398,7 @@ __declspec(dllexport) int __cdecl bb_uwp_initialize(const char* local, const cha
         fclose(fps_file);
     }
     const int native_cpu=target==60;
+    printf("XsMode1 target=%d\n",target);
     if (!setting("BB_XS_NATIVE_60",native_cpu ? "1" : "0")) return 5;
     int deferred_descriptors=native_cpu;
     if(descriptor_file) {

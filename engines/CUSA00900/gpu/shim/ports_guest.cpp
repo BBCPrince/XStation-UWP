@@ -327,6 +327,84 @@ u8* AllocNear(size_t bytes) {
     return nullptr;
 }
 
+// Bloodborne 1.09 keeps the pixel registers eight bytes into the shader payload.
+// A stage can exist with no payload. Select the existing absent-stage path before
+// caching it, since the caller also reads the payload after the GNM call.
+// Only the local stage selection changes. Never clear the game's shader object.
+std::atomic<LONG*> pixelMisses{nullptr};
+bool InstallPixelStageGuard() {
+    constexpr u64 select = 0x26bc378, bind = 0x26ce394, unbind = 0x26ce492;
+    constexpr u8 load[] = {0x49,0x8b,0x84,0x24,0x68,0x1e,0,0};
+    constexpr u8 save[] = {0x48,0x89,0x85,0xe0,0xfe,0xff,0xff};
+    constexpr u8 check[] = {0x4d,0x85,0xe4,0x0f,0x84,0xf5,0,0,0};
+    constexpr u8 empty[] = {0x31,0xf6,0x4c,0x89,0xf7,0xe8,0x24,0x6f,0x9a,0xfe};
+    constexpr u8 regs[] = {0x49,0x8b,0xb5,0,1,0,0,0x48,0x83,0xc6,8};
+    constexpr u8 direct[] = {0x49,0x8b,0xb4,0x24,0,1,0,0,0x48,0x83,0xc6,8};
+    if (!Matches(select,load,sizeof load) || !Matches(select+sizeof load,save,sizeof save) ||
+        !Matches(bind,check,sizeof check) || !Matches(unbind,empty,sizeof empty) ||
+        !Matches(0x26bcf1c,regs,sizeof regs) || !Matches(0x26ce52f,direct,sizeof direct))
+        return false;
+
+    // The four cached draws all take their selection from this stack local.
+    // Replay the load, then normalize only a non-null stage with a null payload.
+    constexpr u8 cached[] = {
+        0x48,0x85,0xc0, 0x74,19,                 // test rax,rax / jz resume
+        0x48,0x83,0xb8,0,1,0,0,0, 0x75,9,       // cmp qword [rax+100h],0 / jne resume
+        0xf0,0xff,0x05,0,0,0,0,                 // lock inc dword [rip+cachedMisses]
+        0x31,0xc0                                // xor eax,eax
+    };
+    // The independent bind has its own null branch. Leave r12 untouched.
+    constexpr u8 standalone[] = {
+        0x4d,0x85,0xe4, 0x74,23,                 // test r12,r12 / jz missing (no count)
+        0x49,0x83,0xbc,0x24,0,1,0,0,0, 0x74,5   // cmp qword [r12+100h],0 / je count
+    };
+    // Counters live on a separate non-executable page. No callbacks or file IO on draws.
+    auto* page = AllocNear(0x2000);
+    if (!page) return false;
+    auto* second = page + 64;
+    std::memcpy(page,load,sizeof load);
+    std::memcpy(page+sizeof load,cached,sizeof cached);
+    std::memcpy(second,standalone,sizeof standalone);
+    auto jump = [](u8* out, const u8* from, const u8* to) {
+        const auto delta = reinterpret_cast<std::intptr_t>(to) -
+                           reinterpret_cast<std::intptr_t>(from+5);
+        if (delta < INT32_MIN || delta > INT32_MAX) return false;
+        const auto offset = static_cast<std::int32_t>(delta);
+        out[0] = 0xe9;
+        std::memcpy(out+1,&offset,sizeof offset);
+        return true;
+    };
+    auto* resume = page+sizeof load+sizeof cached;
+    auto* valid = second+sizeof standalone;
+    auto* counters = page+0x1000;
+    auto* countDirect = valid+5;
+    constexpr u8 increment[] = {0xf0,0xff,0x05,0,0,0,0};
+    std::memcpy(countDirect,increment,sizeof increment);
+    auto* missing = countDirect+sizeof increment;
+    const auto dispCached = static_cast<std::int32_t>(counters-(resume-2));
+    const auto dispDirect = static_cast<std::int32_t>(counters+sizeof(LONG)-missing);
+    std::memcpy(resume-6,&dispCached,sizeof dispCached);
+    std::memcpy(missing-4,&dispDirect,sizeof dispDirect);
+    u8 entry[sizeof load], other[sizeof check];
+    std::memset(entry,0x90,sizeof entry);
+    std::memset(other,0x90,sizeof other);
+    DWORD old = 0;
+    // Validate every displacement and finalize both targets before changing the image.
+    if (!jump(resume,resume,g_image+select+sizeof load) ||
+        !jump(valid,valid,g_image+bind+sizeof check) ||
+        !jump(missing,missing,g_image+unbind) ||
+        !jump(entry,g_image+select,page) || !jump(other,g_image+bind,second) ||
+        !VirtualProtect(page,0x1000,PAGE_EXECUTE_READ,&old) ||
+        !FlushInstructionCache(GetCurrentProcess(),page,0x1000)) {
+        VirtualFree(page,0,MEM_RELEASE);
+        return false;
+    }
+    std::memcpy(g_image+select,entry,sizeof entry);
+    std::memcpy(g_image+bind,other,sizeof other);
+    pixelMisses.store(reinterpret_cast<LONG*>(counters),std::memory_order_release);
+    return true;
+}
+
 // FX initialization layout and original ABI verified in the 1.09 executable.
 // Source of the three call sites: deadinside28/bloodborne_pc (see history378.h).
 static DWORD startup_tid;
@@ -488,11 +566,21 @@ void FastInflate() {
 }
 } // namespace
 
+extern "C" int xs_pixel_misses(unsigned* cached, unsigned* direct) {
+    auto* counts = pixelMisses.load(std::memory_order_acquire);
+    if (!counts) return 0;
+    *cached = static_cast<unsigned>(InterlockedCompareExchange(counts,0,0));
+    *direct = static_cast<unsigned>(InterlockedCompareExchange(counts+1,0,0));
+    return 1;
+}
+
 // probe.c, after the patch file and before the image's protections are set (rodata still writable).
 extern "C" void bb_ports_guest_install(unsigned char* image, uint64_t size) {
     Ahead483::init();
     g_image = image;
     g_size = size;
+    std::fprintf(stderr, "Pixel stage guard: %s\n",
+                 CheckSites() && InstallPixelStageGuard() ? "active" : "unavailable");
     InstallHistoryReset();
     if(Load407::Mode())std::fprintf(stderr,"XsModel411 hook=%u mode=%d\n",unsigned(Install411()),Load407::Mode());
     if (BbPortFixes::On(BbPortFixes::RespawnBit)) {

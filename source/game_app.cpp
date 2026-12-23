@@ -1419,7 +1419,10 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         // XStation (2026-11-13): the dashboard reads these at the next launch to say why the game closed.
         DeleteFileW((localPath+L"\\last-exit-reason.txt").c_str());
         { std::wofstream last(root+L"\\last-game.txt",std::ios::trunc); last<<titleId; }
-        CrashReport::Begin(localPath);
+        const auto sessionVersion = Windows::ApplicationModel::Package::Current().Id().Version();
+        CrashReport::Begin(localPath, std::to_string(sessionVersion.Major) + "." +
+            std::to_string(sessionVersion.Minor) + "." + std::to_string(sessionVersion.Build) +
+            "." + std::to_string(sessionVersion.Revision));
         CreateDirectoryW((localPath+L"\\tlou-bb194-user").c_str(),nullptr);
         CloseEarlierProcesses(root);
         // 2026-11-17 (other regions): a game prepared with another title's engine (its image matched) runs with it;
