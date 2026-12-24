@@ -2,6 +2,8 @@
 
 The actual native runtime source is under `engines/<title-id>/`. These are modified local snapshots, not empty upstream references or links to private binaries. Mesa is built from its pinned upstream source archive and the full replacement C/C++ files under `graphics/mesa/`. No pre-existing local object archive is used by the new build.
 
+Minecraft: Story Mode (`CUSA06409`) shares the `CUSA02343` engine and Mesa source. Its CMake project selects the Story Mode implementations for game services, image verification, shader translation and cache handling. Build it with the same commands using `CUSA06409` as the title ID.
+
 Use a short checkout path such as `C:/src/xstationuwp`. The vendored AMD generated headers have long names; enable Git long paths (`git config --global core.longpaths true`) before cloning on Windows if needed.
 
 ## Windows / host

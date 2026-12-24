@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$MsysRoot,
-    [ValidateSet('CUSA00552','CUSA00900','CUSA02343','CUSA07408','CUSA08344')]
-    [string[]]$Titles = @('CUSA00552','CUSA00900','CUSA02343','CUSA07408','CUSA08344'),
+    [ValidateSet('CUSA00552','CUSA00900','CUSA02343','CUSA06409','CUSA07408','CUSA08344')]
+    [string[]]$Titles = @('CUSA00552','CUSA00900','CUSA02343','CUSA06409','CUSA07408','CUSA08344'),
     [ValidateRange(1,32)][int]$Jobs = 3,
     [switch]$LTO
 )

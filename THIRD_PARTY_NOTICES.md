@@ -55,6 +55,8 @@ The cited port projects retain their own upstream attribution. XStation's local 
 
 The game runtimes XStation loads (`*-uwp-runtime.dll`) are based on GPL-2.0-or-later port/renderer sources. Their modified local source snapshots are now included under `engines/<title>/`, with retained upstream license texts and notices. The relevant roots include Supermedo's Bloodborne/Uncharted projects, earlier bbport and shadPS4 contributions, and the local UWP adaptation chain recorded in `provenance.json`. Standard host/runtime interfaces remain in `source/uwp_host.h` and `source/runtime_text_input.h`.
 
+The Minecraft: Story Mode runtime (CUSA06409) adapts the CUSA02343 runtime and shares its source dependencies, notices and Mesa configuration. Its XStation changes include title-specific game services, file handling, shader translation and cache versioning. Minecraft: Story Mode and associated trademarks belong to their respective owners. The game and its assets are supplied by the user.
+
 `vulkan_dzn.dll` is built from Mesa Dozen and is a separate graphics component, not itself described here as a GPL-only game runtime. Mesa includes multiple licenses, predominantly MIT-style; retain the exact notices for the source revision and dependencies actually distributed. Mesa licensing reference: https://docs.mesa3d.org/license.html
 
 The pinned Mesa archive and local full-source replacements are described in `graphics/mesa`. Source modifications include the shader/compiler, memory/resource and host native-cache integration used by the local graphics path. Original file notices are retained. Title source snapshots also retain the notices for their bundled FSR/AMD SDK source, ImGui, LibAtrac9, shadNet and other source dependencies.

@@ -33,6 +33,16 @@
       "binary_equivalence_claimed": false
     },
     {
+      "title_id": "CUSA06409",
+      "name": "Minecraft: Story Mode",
+      "source": "engines/CUSA06409",
+      "runtime_file": "tlou-uwp-runtime.dll",
+      "cmake_target": "xstation-runtime",
+      "original_installed_runtime_sha256": "9568794e0f30c7ec50bf561b7f0a6fa5611a962cf008b41901215bae7d11e309",
+      "original_installed_dozen_sha256": "54c3e0d46675b4822433cd01618028277554768762fba998411df339e63b23ce",
+      "binary_equivalence_claimed": false
+    },
+    {
       "title_id": "CUSA07408",
       "name": "God of War",
       "source": "engines/CUSA07408",

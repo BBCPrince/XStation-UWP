@@ -1,6 +1,6 @@
 # Game compatibility and performance
 
-Last reviewed: **2026-12-22**. These are recorded **Xbox Series X Developer Mode** results, not general emulator compatibility claims. Version 0.1.4.25 addresses a TLOU startup buffer-arena assertion reported on Series S; a full Series S gameplay test is not established by these records. No complete campaign has been verified for any title.
+Last reviewed: **2026-12-23**. These are recorded **Xbox Series X Developer Mode** results, not general emulator compatibility claims. Version 0.1.4.25 addresses a TLOU startup buffer-arena assertion reported on Series S; a full Series S gameplay test is not established by these records. No complete campaign has been verified for any title.
 
 **Build scope:** gameplay results below come from earlier installed development binaries. The source rebuild documented in [BUILD-VALIDATION.json](BUILD-VALIDATION.json) passed build/package checks, but has **not** been gameplay-tested. Rebuilding this repository does not guarantee the same results. God of War and Detroit's later development tests also differ from their packaged engine snapshots.
 
@@ -13,6 +13,7 @@ FPS describes the specified scene and settings. Loading, first-time shader compi
 | **Bloodborne** — `CUSA00900` | **1.09** | In-game | **59.45 FPS average** in 0.1.4.504 | Hunter’s Dream and Central Yharnam tested across builds | Series X, Native 60, 720p. The lowest two seconds averaged 51.2 FPS. Series S still needs testing with these memory settings. |
 | **The Last of Us Remastered** — `CUSA00552` | **1.00** (base game) | In-game; limited checkpoints tested | **25–30** in the recorded XStation gameplay checks; later default check **29–30** | Menus, Continue into gameplay, pause menu and controls from saved checkpoints | 30 FPS cap, compact-memory/reduced-texture setup. The test notes do not identify a completed chapter or campaign milestone. These results do **not** establish 30 FPS in the demanding courtyard or every later area. |
 | **Uncharted 1: Drake's Fortune**, within The Nathan Drake Collection — `CUSA02343` | **1.00** (base collection) | In-game; early areas tested | **30 capped** in later cache tests; early boat-deck test **58–59 average uncapped** | Early U1 jungle and boat-deck saves; movement and loading transitions | Memory/texture reductions and title-specific graphics workarounds. Uncapped 15-minute test averaged **58.4**, with slowest 5% around **53**: not a locked 60. Later chapters unverified. |
+| **Minecraft: Story Mode** — `CUSA06409` (Europe) | **1.00** (base game) | Playable, early game | **About 60** in the Xbox main menu | Title screen, menu, game start and audio on Xbox. Episode 1 opening dialogue on PC. | Xbox checks used the standalone runtime included in 0.1.4.517. Public host and import tested on PC. Later episodes and online features unverified. |
 | **God of War (2018)** — `CUSA07408` | **1.35** | In-game in earlier standalone development tests; below target performance | **16–17.7** in the later standalone test | Opening gameplay, including the Leviathan Axe swing prompt | This later performance trial was **not integrated into XStation's packaged engine**. Earlier memory/startup failures and slowdowns occurred; sustained 30 FPS and later progress unverified. |
 | **Detroit: Become Human** — `CUSA08344` | **1.00** (base game) | In-game in development tests; limited first-chapter route | **27.9–28.3 average** on the tested walk; **29–30** in lighter stretches, slower in heavier sections | Chapter 1, **The Hostage** tutorial/hallway route; intro also reached | Later tuned runtime differs from the packaged snapshot. Streaming/shader hitches remain; Audio3d is implemented as a silent sink, so audio support is incomplete. Later chapters unverified. |
 
@@ -25,7 +26,7 @@ Use these game versions with the listed title IDs. Other updates and regions are
 | **Uncharted 2: Among Thieves** | No confirmed gameplay/FPS test. Inclusion in the collection's game files does not establish compatibility. |
 | **Uncharted 3: Drake's Deception** | No confirmed gameplay/FPS test. Inclusion in the collection's game files does not establish compatibility. |
 | **Marvel's Spider-Man (PS4)** | No title runtime supplied in this repository; no XStation gameplay/FPS result. Separate launcher projects and dashboard artwork are not proof of support here. |
-| Other PS4 games | Not established by these five title-runtime snapshots. |
+| Other PS4 games | Not established by these six runtimes. |
 
 ## Reading the numbers
 

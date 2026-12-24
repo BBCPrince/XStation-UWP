@@ -6,7 +6,9 @@
 
 XStation provides a console dashboard, game details and settings, USB discovery, Wi-Fi transfer, and on-console import/preparation for supported PS4 game dumps supplied by the user.
 
-**[Download XStation 0.1.4.516 for Xbox (x64 MSIX)](https://github.com/BBCPrince/XStation-UWP/releases/download/v0.1.4.516/XStation-public_0.1.4.516_x64.msix)**
+**[Download XStation 0.1.4.517 for Xbox (x64 MSIX)](https://github.com/BBCPrince/XStation-UWP/releases/download/v0.1.4.517/XStation-public_0.1.4.517_x64.msix)**
+
+**New in 0.1.4.517** — Minecraft: Story Mode, European edition (CUSA06409), version 1.00. Use **Add Game** to import your own base game. No update is required.
 
 **Bloodborne 1.09** defaults to **720p and Native 60 FPS** on a fresh install. Updates preserve your saved settings. Select Bloodborne in the library and use the D-pad to change settings.
 
@@ -26,6 +28,7 @@ Recorded **Xbox Series X Developer Mode** results from the listed builds; **no f
 | Bloodborne | **1.09** | **59.45 FPS average** in a 58-second Series X test on 0.1.4.504 at 720p with Native 60 | Hunter's Dream and Central Yharnam tested across builds. Brief drops can occur when entering a new area. |
 | The Last of Us Remastered | **1.00** (base game) | **25–30** in recorded XStation checks; 30 cap | Menus and in-game saved checkpoints; chapter completion not established |
 | Uncharted 1: Drake's Fortune (Nathan Drake Collection) | **1.00** (base collection) | **30 capped**; **58–59 average uncapped** on early boat deck | Early jungle and boat-deck gameplay |
+| Minecraft: Story Mode | **1.00** (Europe, CUSA06409) | **About 60** in the main menu | Game started on Xbox with working audio. Later episodes unverified. |
 | God of War (2018) | **1.35** | **16–18**, later standalone development build | Opening gameplay / axe-swing prompt; later trial not integrated into packaged engine |
 | Detroit: Become Human | **1.00** (base game) | **About 28 average**, later tuned development build | Chapter 1: The Hostage tutorial/hallway; packaged snapshot differs |
 | Uncharted 2 / Uncharted 3 | Not verified | Not measured | Gameplay not verified |
@@ -51,7 +54,7 @@ The application is written in **C++20**, using C++/WinRT and Windows UWP APIs. T
 | [`source/usb_files.cpp`](source/usb_files.cpp) | USB discovery and file access |
 | [`source/native_cache_bridge.cpp`](source/native_cache_bridge.cpp) | Native compiler-cache integration |
 | [`source/Assets`](source/Assets) | App icons and splash |
-| [`engines`](engines) | Five native title runtimes, renderer/shader-translator sources, source dependencies, and defaults |
+| [`engines`](engines) | Six native title runtimes, renderer/shader-translator sources, source dependencies, and defaults |
 | [`graphics/mesa`](graphics/mesa) | Pinned Mesa source build and full local C/C++ source replacements |
 | [`build`](build) | Source-build, dependency-preparation, staging, and asset helpers |
 
@@ -69,7 +72,7 @@ For the host alone, run `build/build-launcher.ps1`. It generates its local PKG-r
 
 ## Scope and compatibility
 
-This repository contains the dashboard, host, preparation code, all five title-runtime source snapshots, and the local Mesa/Dozen changes. The build compiles the runtimes and drivers and stages them into the UWP package. It does not supply a game. Bloodborne's matching game-specific patch payload is an optional locally supplied staging input; see the runtime build guide.
+This repository contains the dashboard, host, preparation code, all six title runtimes, and the local Mesa/Dozen changes. The build compiles the runtimes and drivers and stages them into the UWP package. It does not supply a game. Bloodborne's matching game-specific patch payload is an optional locally supplied staging input; see the runtime build guide.
 
 A game requires its matching runtime, supported version, and prepared image. This is not universal PS4 compatibility. Game files, game artwork, saves, console keys, compiled caches, prebuilt runtime DLLs, and prebuilt driver DLLs are not included. Third-party FSR shaders distributed with their source dependency are distinct from game shaders. The dashboard loads game artwork from the user's own game folders.
 

@@ -11,7 +11,7 @@ $root = Split-Path $PSScriptRoot -Parent
 & (Join-Path $PSScriptRoot 'build-runtimes.ps1') -MsysRoot $MsysRoot -Jobs $Jobs
 $linuxRoot = (& wsl.exe -d $WslDistribution -- wslpath -a $root).Trim()
 if ($LASTEXITCODE -ne 0 -or -not $linuxRoot) { throw 'Cannot map repository into WSL.' }
-foreach ($title in @('CUSA00552','CUSA00900','CUSA02343','CUSA07408','CUSA08344')) {
+foreach ($title in @('CUSA00552','CUSA00900','CUSA02343','CUSA06409','CUSA07408','CUSA08344')) {
     & wsl.exe -d $WslDistribution -- env "MESON=$MesonPath" bash "$linuxRoot/build/build-mesa.sh" $title $Jobs
     if ($LASTEXITCODE -ne 0) { throw "${title}: Mesa source build failed." }
 }

@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.24)
+project(StoryMode LANGUAGES C CXX)
+
+# Both engines use the same base. Only this build replaces the files whose
+# implementations differ for Story Mode. Keep the neighboring target intact.
+set(base "${CMAKE_CURRENT_SOURCE_DIR}/../../CUSA02343/gpu")
+add_subdirectory("${base}" common)
+foreach(target IN ITEMS bbgpu xstation-runtime)
+    get_target_property(files ${target} SOURCES)
+    set(selected "")
+    foreach(src IN LISTS files)
+        get_filename_component(full "${src}" ABSOLUTE BASE_DIR "${base}")
+        file(RELATIVE_PATH rel "${base}" "${full}")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${rel}")
+            list(APPEND selected "${CMAKE_CURRENT_SOURCE_DIR}/${rel}")
+        else()
+            list(APPEND selected "${full}")
+        endif()
+    endforeach()
+    set_property(TARGET ${target} PROPERTY SOURCES "${selected}")
+endforeach()
+target_include_directories(bbgpu BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/shim")
+set_target_properties(xstation-runtime PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

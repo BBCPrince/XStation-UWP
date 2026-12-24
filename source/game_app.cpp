@@ -1463,7 +1463,9 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
             // VK_DRIVER_FILES to it), on a USB drive too: a 190-byte file in the game's own XStation folder.
             std::string dll=to_string(installed+L"\\"+enginePath+L"\\vulkan_dzn.dll"),json;
             for(const char c:dll){ if(c=='\\') json+="\\\\"; else json+=c; }
-            std::ofstream icd(gameFolder+L"\\dzn_icd.x86_64.json",std::ios::trunc);
+            // Story Mode reads the driver path from its writable per-title folder.
+            const auto& driverFolder = engineId == L"CUSA06409" ? localPath : gameFolder;
+            std::ofstream icd(driverFolder+L"\\dzn_icd.x86_64.json",std::ios::trunc);
             icd<<"{\n  \"file_format_version\": \"1.0.0\",\n  \"ICD\": {\n    \"library_path\": \""<<json<<"\",\n    \"api_version\": \"1.1.354\"\n  }\n}\n";
         }
         // 2026-11-14: shader packs made at prepare time sit in the game's folder (internal or USB); a bb-env.txt

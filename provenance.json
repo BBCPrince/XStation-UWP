@@ -1,6 +1,6 @@
 {
   "review_date": "2026-11-14",
-  "scope": "XStation host, five native runtime source snapshots, local Mesa source replacements, and source-build integration; no game content, generated key-bearing headers, or prebuilt runtime/driver DLLs.",
+  "scope": "XStation host, six native title runtimes, local Mesa source replacements, and source-build integration; no game content, generated key-bearing headers, or prebuilt runtime/driver DLLs.",
   "host_chain": [
     {
       "project": "Local Bloodborne UWP host",
@@ -48,6 +48,12 @@
     "snapshot_kind": "Local working source snapshots; original file notices preserved",
     "build_recipe_changes": "CMake retargeted to the title UWP DLLs, desktop/test executables omitted, missing later frame-generation integration retained",
     "binary_equivalence_claimed": false
+  },
+  "CUSA06409": {
+    "base": "engines/CUSA02343",
+    "source": "engines/CUSA06409",
+    "mesa_source": "graphics/mesa/titles/CUSA02343",
+    "release": "0.1.4.517"
   },
   "mesa_source": {
     "url": "https://archive.mesa3d.org/mesa-26.2.4.tar.xz",

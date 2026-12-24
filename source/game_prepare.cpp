@@ -759,6 +759,7 @@ struct Recipe {
 };
 const char* kBloodbornePatchesSha256 = "3bcde5d4485ba7b129550243740d3c377572669c6c7e8a6aa9d7d9ca2db7cd6f";
 const Recipe kRecipes[] = {
+    {L"CUSA06409", "c4a2ec9dbbf869b252c32ce11fba0094cb12643de529914eb4d3a2bfe36e08d6", true, true, nullptr}, // Minecraft: Story Mode 1.00
     {L"CUSA02343", "f05237186c2b4d25ca23bc1cc1ab7301d19efcba3a4e35b2664331479f20107c", true, true, nullptr},  // Uncharted: The Nathan Drake Collection
     {L"CUSA07408", "5b5622f78e551a88c48b2367e81a98edbc0de7478c0ac959c1ba97160dccd625", false, false, L"redzone-sites.bin"}, // God of War 1.35
     // The Last of Us Remastered 1.00 (prepare_guarded_tlou.py): its GPU wait's 2.0 s limit compares against 60.0 instead.

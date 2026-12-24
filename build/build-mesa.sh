@@ -5,7 +5,9 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 title=${1:?Usage: build-mesa.sh CUSA00552 [jobs]}
 jobs=${2:-3}
 meson=${MESON:-meson}
-case "$title" in CUSA00552|CUSA00900|CUSA02343|CUSA07408|CUSA08344) ;; *) echo 'Unsupported title' >&2; exit 2;; esac
+case "$title" in CUSA00552|CUSA00900|CUSA02343|CUSA06409|CUSA07408|CUSA08344) ;; *) echo 'Unsupported title' >&2; exit 2;; esac
+driver="$title"
+if [[ "$title" == CUSA06409 ]]; then driver=CUSA02343; fi
 cache="$root/out/downloads"
 work=${XSTATION_MESA_WORK:-"$root/out/mesa/shared"}
 archive="$cache/mesa-26.2.4.tar.xz"
@@ -20,7 +22,7 @@ if [[ ! -d "$work/source" ]]; then
     tar -xJf "$archive" -C "$work/source" --strip-components=1
 fi
 python3 "$root/graphics/mesa/sync-source.py" "$work/source" \
-    "$root/graphics/mesa/common" "$root/graphics/mesa/titles/$title"
+    "$root/graphics/mesa/common" "$root/graphics/mesa/titles/$driver"
 python3 "$root/graphics/mesa/sync-source.py" "$work/source/subprojects" \
     "$root/graphics/mesa/dependencies"
 setup_args=()

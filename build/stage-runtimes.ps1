@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)][string]$MsysRoot,
-    [string[]]$Titles = @('CUSA00552','CUSA00900','CUSA02343','CUSA07408','CUSA08344'),
+    [string[]]$Titles = @('CUSA00552','CUSA00900','CUSA02343','CUSA06409','CUSA07408','CUSA08344'),
     [string]$BloodbornePatchFile,
     [string]$Bloodborne720pPatchFile
 )

@@ -3,7 +3,7 @@
 ## Included
 
 - C++20/C++/WinRT UWP dashboard and host, import/preparation logic, USB/Wi-Fi access, settings and per-title state.
-- Native C/C++ runtime snapshots for CUSA00552 (The Last of Us Remastered), CUSA00900 (Bloodborne), CUSA02343 (The Nathan Drake Collection), CUSA07408 (God of War), and CUSA08344 (Detroit).
+- Native C/C++ runtime snapshots for CUSA00552 (The Last of Us Remastered), CUSA00900 (Bloodborne), CUSA02343 (The Nathan Drake Collection), CUSA06409 (Minecraft: Story Mode), CUSA07408 (God of War), and CUSA08344 (Detroit).
 - Their renderer, shader translator, UWP entry, memory/thread/API implementations, source dependencies and upstream notices.
 - Full local Mesa source replacements plus a hash-pinned download of upstream Mesa 26.2.4, and the cross-build recipe.
 - Numeric preparation metadata: offsets, instruction lengths and hashes. These lists contain no original guest instructions and rebuild the supported red-zone site files byte-for-byte.

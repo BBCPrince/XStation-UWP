@@ -90,6 +90,7 @@ const Tested kTested[] = {
     {L"CUSA00900", L"About 59 FPS", L"Reduced quality"},
     {L"CUSA00552", L"About 30 FPS", L"Experimental"},
     {L"CUSA07408", L"About 15 FPS", L"Experimental"},
+    {L"CUSA06409", L"Menu: ~60 FPS", L"Playable"},
     {L"CUSA08344", L"About 25 FPS", L"Playable"}, // 2026-11-18: intro ~28, chapter 1 22-25 FPS, looks right
     {L"CUSA02299", L"No gameplay yet", L"Crashes early"},
 };
@@ -99,6 +100,7 @@ const Compatible kCompatible[] = {
     {L"CUSA02343", L"Uncharted: The Nathan Drake Collection", L"1.00, no update", L"Europe"},
     {L"CUSA00900", L"Bloodborne", L"1.09 (game + update 1.09)", L"US"},
     {L"CUSA00552", L"The Last of Us Remastered", L"1.00, no update", L"US"},
+    {L"CUSA06409", L"Minecraft: Story Mode", L"1.00, no update", L"Europe"},
     {L"CUSA08344", L"Detroit: Become Human", L"1.00, no update", L"US"},
     {L"CUSA07408", L"God of War", L"1.35 (game + update 1.35)", L"US"},
 };
