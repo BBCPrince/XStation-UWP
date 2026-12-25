@@ -2,6 +2,8 @@
 
 ## Included
 
+- [P.T. (CUSA01127)](engines/CUSA01127) uses separate UWP integration and importer source with pinned upstream Hallway Engine and LibOrbisPkg dependencies.
+
 - C++20/C++/WinRT UWP dashboard and host, import/preparation logic, USB/Wi-Fi access, settings and per-title state.
 - Native C/C++ runtime snapshots for CUSA00552 (The Last of Us Remastered), CUSA00900 (Bloodborne), CUSA02343 (The Nathan Drake Collection), CUSA06409 (Minecraft: Story Mode), CUSA07408 (God of War), and CUSA08344 (Detroit).
 - Their renderer, shader translator, UWP entry, memory/thread/API implementations, source dependencies and upstream notices.

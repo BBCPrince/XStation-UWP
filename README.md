@@ -6,9 +6,13 @@
 
 XStation provides a console dashboard, game details and settings, USB discovery, Wi-Fi transfer, and on-console import/preparation for supported PS4 game dumps supplied by the user.
 
-**[Download XStation 0.1.4.517 for Xbox (x64 MSIX)](https://github.com/BBCPrince/XStation-UWP/releases/download/v0.1.4.517/XStation-public_0.1.4.517_x64.msix)**
+**[Download the latest XStation release for Xbox](https://github.com/BBCPrince/XStation-UWP/releases/latest)**
 
-**New in 0.1.4.517** — Minecraft: Story Mode, European edition (CUSA06409), version 1.00. Use **Add Game** to import your own base game. No update is required.
+**New in 0.1.4.519** — P.T. and Bloodborne DLC support. Import your own files through **Add Game** over Wi-Fi or USB.
+
+**P.T.** uses the US demo CUSA01127 v1.00. Allow 3 GiB for import. No game update is required.
+
+**Bloodborne DLC** supports The Old Hunters, Messenger Yharnam Hat and Messenger Top Hat for US CUSA00900 v1.09. Select all three packages together over Wi-Fi or install them individually from USB. The game details screen shows the installed count.
 
 **Bloodborne 1.09** defaults to **720p and Native 60 FPS** on a fresh install. Updates preserve your saved settings. Select Bloodborne in the library and use the D-pad to change settings.
 
@@ -28,6 +32,7 @@ Recorded **Xbox Series X Developer Mode** results from the listed builds; **no f
 | Bloodborne | **1.09** | **59.45 FPS average** in a 58-second Series X test on 0.1.4.504 at 720p with Native 60 | Hunter's Dream and Central Yharnam tested across builds. Brief drops can occur when entering a new area. |
 | The Last of Us Remastered | **1.00** (base game) | **25–30** in recorded XStation checks; 30 cap | Menus and in-game saved checkpoints; chapter completion not established |
 | Uncharted 1: Drake's Fortune (Nathan Drake Collection) | **1.00** (base collection) | **30 capped**; **58–59 average uncapped** on early boat deck | Early jungle and boat-deck gameplay |
+| P.T. | **1.00** (US, CUSA01127) | **60 FPS median** at 1080p | Hallway, movement and audio tested on Xbox. Full playthrough unverified. |
 | Minecraft: Story Mode | **1.00** (Europe, CUSA06409) | **About 60** in the main menu | Game started on Xbox with working audio. Later episodes unverified. |
 | God of War (2018) | **1.35** | **16–18**, later standalone development build | Opening gameplay / axe-swing prompt; later trial not integrated into packaged engine |
 | Detroit: Become Human | **1.00** (base game) | **About 28 average**, later tuned development build | Chapter 1: The Hostage tutorial/hallway; packaged snapshot differs |
@@ -54,7 +59,7 @@ The application is written in **C++20**, using C++/WinRT and Windows UWP APIs. T
 | [`source/usb_files.cpp`](source/usb_files.cpp) | USB discovery and file access |
 | [`source/native_cache_bridge.cpp`](source/native_cache_bridge.cpp) | Native compiler-cache integration |
 | [`source/Assets`](source/Assets) | App icons and splash |
-| [`engines`](engines) | Six native title runtimes, renderer/shader-translator sources, source dependencies, and defaults |
+| [`engines`](engines) | Six Mesa runtime integrations and the P.T. Direct3D 12 port, renderer/shader-translator sources, source dependencies, and defaults |
 | [`graphics/mesa`](graphics/mesa) | Pinned Mesa source build and full local C/C++ source replacements |
 | [`build`](build) | Source-build, dependency-preparation, staging, and asset helpers |
 
@@ -72,7 +77,7 @@ For the host alone, run `build/build-launcher.ps1`. It generates its local PKG-r
 
 ## Scope and compatibility
 
-This repository contains the dashboard, host, preparation code, all six title runtimes, and the local Mesa/Dozen changes. The build compiles the runtimes and drivers and stages them into the UWP package. It does not supply a game. Bloodborne's matching game-specific patch payload is an optional locally supplied staging input; see the runtime build guide.
+This repository contains the dashboard, host, preparation code, seven title integrations, and the local Mesa/Dozen changes. The [P.T. build guide](engines/CUSA01127) covers its separate Direct3D 12 runtime and package layout. It does not supply a game. Bloodborne's matching game-specific patch payload is an optional locally supplied staging input; see the runtime build guide.
 
 A game requires its matching runtime, supported version, and prepared image. This is not universal PS4 compatibility. Game files, game artwork, saves, console keys, compiled caches, prebuilt runtime DLLs, and prebuilt driver DLLs are not included. Third-party FSR shaders distributed with their source dependency are distinct from game shaders. The dashboard loads game artwork from the user's own game folders.
 
@@ -80,12 +85,14 @@ Testing has been on Xbox Series X in Developer Mode. Performance and memory beha
 
 ## Credits
 
+[Built on Hallway Engine by LoreanXavier](https://github.com/LoreanXavier/pt-pc). XStation adapts P.T. PC Port 1.1.3 for Xbox UWP. See the [modified source and build guide](engines/CUSA01127).
+
 Development uses the [Bloodborne PC project](https://github.com/Supermedo/bloodborne_pc) and [Uncharted: The Nathan Drake Collection PC project](https://github.com/Supermedo/uncharted_pc) by Supermedo / Mohammed Albarghouthi and contributors, with local UWP/Xbox adaptations. Earlier work includes [bbport by deadinside28](https://github.com/deadinside28/bloodborne_pc) and [shadPS4](https://github.com/shadps4-emu/shadPS4). The graphics path uses [Mesa Dozen](https://www.mesa3d.org/).
 
 The PKG reader is adapted from [OrbisPkgTool](https://github.com/pearlxcore/OrbisPkgTool), with [miniz](https://github.com/richgel999/miniz) for decompression. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [provenance.json](provenance.json).
 
 ## License
 
-The existing software license is **GPL-2.0-or-later**; third-party components retain their notices and applicable licenses. The runtime snapshots and Mesa changes retain their upstream source notices. Standard toolchain libraries remain external build dependencies, with their installed version inventory recorded in `engines/CLANG64-PACKAGES.lock.txt`. Redistributing a built package also requires satisfying those libraries' applicable license/source obligations.
+The dashboard is **GPL-2.0-or-later**. The modified P.T. integration is **GPL-3.0-or-later** with [additional terms](engines/CUSA01127/ADDITIONAL-TERMS.md). The importer uses [LGPL-3.0-or-later](engines/CUSA01127/LICENSE-LibOrbisPkg.txt). Other components retain their own licenses. The runtime snapshots and Mesa changes retain their upstream source notices. Standard toolchain libraries remain external build dependencies, with their installed version inventory recorded in `engines/CLANG64-PACKAGES.lock.txt`. Redistributing a built package also requires satisfying those libraries' applicable license/source obligations.
 
 XStation is independent and is not affiliated with or endorsed by Microsoft, Sony Interactive Entertainment, or any game publisher. Product names identify compatibility.

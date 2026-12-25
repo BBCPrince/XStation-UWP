@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <tuple>
 #include "game_prepare.h"
+#include "pt_import.h"
 #include "tlou_assets.h"
 
 #pragma comment(lib, "bcrypt.lib")
@@ -795,7 +796,7 @@ bool WriteAll(const std::wstring& path, const Bytes& data) {
 
 } // namespace
 
-bool GamePrepareSupported(const std::wstring& titleId) { return FindRecipe(titleId) != nullptr; }
+bool GamePrepareSupported(const std::wstring& titleId) { return titleId==L"CUSA01127" || FindRecipe(titleId) != nullptr; }
 
 std::wstring GamePrepareDataFolder(const std::wstring& titleId) {
     const Recipe* r = FindRecipe(titleId);
@@ -938,6 +939,7 @@ std::wstring GameNeededUpdate(const std::wstring& titleId) {
 
 bool GameMatchData(const std::wstring& titleId, const std::wstring& gameData, const std::wstring& enginesRoot, std::wstring& engineId,
                    std::string& detail) {
+    if(titleId==L"CUSA01127"){engineId=titleId;return PtPkg::Ready(gameData);}
     const std::wstring own = GameEngineId(titleId);
     std::vector<const Recipe*> order;
     if (const Recipe* r = FindRecipe(own)) order.push_back(r);
@@ -960,6 +962,11 @@ bool GameMatchData(const std::wstring& titleId, const std::wstring& gameData, co
 bool GamePrepareAny(const std::wstring& titleId, const std::wstring& gameFolder, const std::wstring& enginesRoot, std::wstring& engineId,
                     std::wstring& error, std::string& detail) {
     engineId = GameEngineId(titleId);
+    if (titleId==L"CUSA01127") {
+        if(PtPkg::Ready(gameFolder+L"\\GameData"))return true;
+        error=L"P.T. game files are missing or incomplete.";
+        return false;
+    }
     if (FindRecipe(engineId)) return GamePrepare(engineId, gameFolder, enginesRoot + L"\\" + engineId, error, detail);
     // No engine of its own: another region's copy, or another game. Each engine's exact image is tried.
     detail += "no engine for " + std::string(titleId.begin(), titleId.end()) + ": trying every engine's game image\n";

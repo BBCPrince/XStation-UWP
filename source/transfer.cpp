@@ -1,6 +1,6 @@
 // XStation Wi-Fi transfer: a small HTTP receiver. SPDX-License-Identifier: GPL-2.0-or-later
 // Listens only after the Add Game page is opened and only in the dashboard (never while a game runs).
-// Every upload needs the pairing code shown on screen; files can only land under Games\ or Import\.
+// Every upload needs the pairing code shown on screen; DLC uses fixed per-title paths under app storage.
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -17,13 +17,14 @@
 #include <thread>
 #include <vector>
 #include "transfer.h"
+#include "bloodborne_dlc.h"
 #include "game_prepare.h"
 #include "pkg_extract.h"
 #include <cwctype>
 
 namespace {
 
-std::wstring root;
+std::wstring root, dlcLocal;
 std::string code;
 std::atomic<bool> running{false};
 std::atomic<uint64_t> received{0};
@@ -54,7 +55,7 @@ progress{width:100%;height:14px;margin-top:6px}#status{font-size:14px;word-break
 </style><main><h1>XSTATION</h1>
 <section><label for="code">Pairing code shown on the Xbox</label><input id="code" type="text" inputmode="numeric" maxlength="6" autocomplete="off"></section>
 <section><h2>Prepared game folder</h2><p>Choose a prepared game folder (named like CUSA07408, with GameData and GameBoot inside). It shows up under Games after you restart XStation.</p><input id="dir" type="file" webkitdirectory><button id="sendDir">Send folder</button></section>
-<section><h2>PKG file</h2><p>The Xbox converts it while it arrives, so it only needs room for the game, not the PKG as well. Send the game's PKG and its update together: they go one at a time, the bigger (the game) first. Bloodborne (update 1.09) and God of War (update 1.35) need both chosen at once; the other games need only the game PKG, no update. First the Xbox reads a few MB of the game's files to check that XStation can play this copy (a copy from any country with the same game files works); nothing else is sent if it can't.</p><input id="pkg" type="file" accept=".pkg" multiple><button id="sendPkg">Send PKG</button></section>
+<section><h2>PKG file</h2><p>For US Bloodborne 1.09, select The Old Hunters, Messenger Yharnam Hat or Messenger Top Hat DLC packages here. You can send all three together without resending the game.</p><p>P.T. needs 3 GiB of free space for temporary storage and conversion. Other games convert as they arrive. Send the game's PKG and its update together: they go one at a time, the bigger (the game) first. Bloodborne (update 1.09) and God of War (update 1.35) need both chosen at once; the other games need only the game PKG, no update. First the Xbox reads a few MB of the game's files to check that XStation can play this copy (a copy from any country with the same game files works); nothing else is sent if it can't.</p><input id="pkg" type="file" accept=".pkg" multiple><button id="sendPkg">Send PKG</button></section>
 <section><div id="status">Nothing sent yet.</div><progress id="bar" value="0" max="1"></progress></section></main>
 <script>
 const $=id=>document.getElementById(id);let busy=false;
@@ -83,7 +84,10 @@ async function probe(code,i,upd){const files=[i.file].concat(upd?[upd]:[]),h={"X
 async function send(list,lanes=4){ if(busy)return; const code=$("code").value.trim(); if(!/^\d{6}$/.test(code)){$("status").textContent="Enter the 6-digit pairing code first.";return}
  if(!list.length){$("status").textContent="Choose something to send first.";return}
  const checked=await fetch("/check",{headers:{"X-Pair-Code":code}}).catch(()=>null);if(!checked||checked.status!=204){$("status").textContent=checked?"Wrong pairing code.":"Can't reach the Xbox. Is XStation open on the Add Game page?";return}
- const infos=[];for(const x of list){if(!x.path.startsWith("Import/"))continue;$("status").textContent="Checking "+x.file.name+"\u2026";const i=await pkgInfo(x.file);if(i&&i.cat){i.file=x.file;infos.push(i)}}
+ const infos=[];for(const x of list){if(!x.path.startsWith("Import/"))continue;$("status").textContent="Checking "+x.file.name+"\u2026";const i=await pkgInfo(x.file);if(i&&i.cat){if(i.cat=="ac"){
+   if(i.id!="CUSA00900"||x.file.size!=1048576){$("status").textContent="Unsupported DLC package. Select a US Bloodborne add-on.";return}
+   x.dlc=true;continue}
+  i.file=x.file;infos.push(i)}}
  for(const i of infos){const game=infos.some(o=>o.id==i.id&&o.cat=="gd"),upd=infos.filter(o=>o.id==i.id&&o.cat=="gp").map(o=>o.ver).join(",");
   const r=await fetch("/pkgcheck?id="+encodeURIComponent(i.id)+"&cat="+encodeURIComponent(i.cat)+"&ver="+encodeURIComponent(i.ver)+"&withgame="+(game?1:0)+"&withupdate="+encodeURIComponent(upd)+"&probe=1",{headers:{"X-Pair-Code":code}}).catch(()=>null);
   if(r&&r.status==409){$("status").textContent=(i.title?i.title+": ":"")+await r.text();return}}
@@ -94,11 +98,11 @@ async function send(list,lanes=4){ if(busy)return; const code=$("code").value.tr
   if(r&&r.status==507){$("status").textContent=await r.text();return}}
  busy=true;$("sendDir").disabled=$("sendPkg").disabled=true;const total=list.reduce((a,x)=>a+x.file.size,0);let done=0,next=0,fail=null,count=0;const live=new Map();
  const paint=(n)=>{const now=done+[...live.values()].reduce((a,b)=>a+b,0);$("bar").value=total?now/total:1;$("status").textContent=fmt(now)+" of "+fmt(total)+" · "+count+" of "+list.length+" files · "+n};
- const one=x=>new Promise((res,rej)=>{const r=new XMLHttpRequest();r.open("PUT","/upload?path="+encodeURIComponent(x.path));r.setRequestHeader("X-Pair-Code",code);
+ const one=x=>new Promise((res,rej)=>{const r=new XMLHttpRequest();r.open("PUT",(x.dlc?"/upload?dlc=1&path=":"/upload?path=")+encodeURIComponent(x.path));r.setRequestHeader("X-Pair-Code",code);
   r.upload.onprogress=e=>{live.set(x.path,e.loaded);paint(x.path)};r.onload=()=>{live.delete(x.path);r.status<300?res():rej(new Error(r.status==403?"Wrong pairing code.":r.status==507?(r.responseText&&!r.responseText.startsWith("507")?r.responseText:"Not enough storage on the Xbox. Free up space and try again."):r.status==409&&r.responseText?r.responseText:"Upload failed ("+r.status+"): "+x.path))};r.onerror=async()=>{live.delete(x.path);let m="";if(x.path.startsWith("Import/")){const q=await fetch("/pkgresult",{headers:{"X-Pair-Code":code}}).catch(()=>null);if(q&&q.status==409)m=await q.text()}rej(new Error(m||"Connection lost at "+x.path))};r.send(x.file)});
  const worker=async()=>{while(!fail&&next<list.length){const x=list[next++];try{await one(x);done+=x.file.size;count++;paint(x.path)}catch(e){fail=e}}};
  await Promise.all(Array.from({length:lanes},worker));
- $("status").textContent=fail?fail.message:"Done: "+count+" files, "+fmt(total)+". Restart XStation to see new games.";busy=false;$("sendDir").disabled=$("sendPkg").disabled=false}
+ $("status").textContent=fail?fail.message:"Done: "+count+" files, "+fmt(total)+(list.every(x=>x.dlc)?". DLC ready. Launch Bloodborne 1.09.":". Restart XStation to see new games.");busy=false;$("sendDir").disabled=$("sendPkg").disabled=false}
 $("sendDir").onclick=()=>send([...$("dir").files].map(f=>({file:f,path:"Games/"+f.webkitRelativePath})));
 $("sendPkg").onclick=()=>send([...$("pkg").files].sort((a,b)=>b.size-a.size).map(f=>({file:f,path:"Import/"+f.name})),1);
 </script></html>)HTML";
@@ -468,7 +472,10 @@ void ProbeWork(std::shared_ptr<Probe> p) {
     std::wstring error, engine;
     std::string detail;
     int result = -1;
-    if (PkgExtractGame(paths, scratch, nullptr, nullptr, false, error, 0, nullptr, false, &only))
+    // P.T. has no guest executable. Its complete file and archives are verified before commit.
+    if (p->id==L"CUSA01127" && p->sizes.size()==1 && p->sizes.front()==1345257472) {
+        engine=p->id; result=1;
+    } else if (PkgExtractGame(paths, scratch, nullptr, nullptr, false, error, 0, nullptr, false, &only))
         result = GameMatchData(p->id, scratch, enginesRoot, engine, detail) ? 1 : 0;
     for (const auto& path : paths) PkgRemoteRemove(path);
     DeleteTree(scratch);
@@ -616,12 +623,38 @@ void SpaceCheck(SOCKET s, const std::string& head, const std::string& target) {
 void Upload(SOCKET s, const std::string& head, const std::string& target, const char* extra, size_t extraSize) {
     if (wrongCodes.load() >= 20) { Plain(s, "403 Forbidden"); return; }
     if (Header(head, "x-pair-code") != code) { ++wrongCodes; Plain(s, "403 Forbidden"); return; }
-    const size_t q = target.find("?path=");
+    const bool dlc = target.rfind("/upload?dlc=1&path=",0)==0;
+    const size_t q = target.find(dlc ? "&path=" : "?path=");
     std::wstring relative;
     if (q == std::string::npos || !SafePath(Decode(target.substr(q + 6)), relative)) { Plain(s, "400 Bad Request"); return; }
     const std::string lengthText = Header(head, "content-length");
     if (lengthText.empty()) { Plain(s, "411 Length Required"); return; }
     const uint64_t length = _strtoui64(lengthText.c_str(), nullptr, 10);
+    if(dlc) {
+        if(length!=BloodborneDlc::Bytes || relative.rfind(L"Import\\",0)!=0 ||
+           !EndsWithPkg(relative) || relative.find(L'\\',7)!=std::wstring::npos) {
+            Message(s,"409 Conflict",L"Select a supported US Bloodborne DLC PKG.");return;
+        }
+        if(streaming.exchange(true)){Message(s,"409 Conflict",L"Another import is in progress.");return;}
+        struct Reset { ~Reset(){--active;streaming=false;} };
+        ++active;Reset reset;
+        try {
+            std::vector<uint8_t> data(BloodborneDlc::Bytes);
+            size_t done=extraSize>data.size()?data.size():extraSize;
+            if(done)std::memcpy(data.data(),extra,done);
+            while(done<data.size()){
+                const int n=recv(s,reinterpret_cast<char*>(data.data()+done),static_cast<int>(data.size()-done),0);
+                if(n<=0){Plain(s,"400 Bad Request");return;}
+                done+=n;
+            }
+            std::wstring result;
+            const bool ok=BloodborneDlc::Install(dlcLocal,data,result);
+            {std::lock_guard<std::mutex> l(convertedLock);lastPkgMessage=result;lastPkgError=ok?L"":result;}
+            if(ok){received+=done;++finished;Plain(s,"204 No Content");}
+            else Message(s,"409 Conflict",result);
+        }catch(...){Message(s,"409 Conflict",L"Could not import the DLC.");}
+        return;
+    }
     // Wi-Fi PKGs convert while they arrive (2026-11-12; a file Import\stream-off.txt turns it off).
     if (relative.rfind(L"Import\\", 0) == 0 && EndsWithPkg(relative) && relative.find(L'\\', 7) == std::wstring::npos &&
         GetFileAttributesW((root + L"\\Import\\stream-off.txt").c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -726,9 +759,10 @@ void Connection(SOCKET s) {
 
 } // namespace
 
-bool StartTransferServer(const std::wstring& dataRoot, std::string& pairingCode, int port) {
+bool StartTransferServer(const std::wstring& dataRoot, std::string& pairingCode, int port, const std::wstring& appLocal) {
     if (running.exchange(true)) { pairingCode = code; return true; }
     root = dataRoot;
+    dlcLocal = appLocal.empty() ? dataRoot : appLocal;
     unsigned char random[4]{};
     BCryptGenRandom(nullptr, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     uint32_t value;

@@ -1,7 +1,14 @@
 # Third-party notices
 
-XStation's software is licensed as a whole under the GNU General Public License v2.0 or later (see `LICENSE`), subject to the retained third-party notices below. This does not claim sole authorship of adapted code.
-It includes or is based on the following works.
+The XStation host is GPL-2.0-or-later. The P.T. integration uses GPL-3.0-or-later with the upstream additional terms. Individual components retain the notices and license terms listed below.
+
+## P.T. PC Port and Hallway Engine
+
+Copyright © 2026 LoreanXavier
+
+[Built on Hallway Engine by LoreanXavier](https://github.com/LoreanXavier/pt-pc). The Xbox UWP adaptation modifies application startup, graphics presentation, input, status display, credits and storage. See [source and build instructions](engines/CUSA01127), [GPL v3](engines/CUSA01127/LICENSE), [additional terms](engines/CUSA01127/ADDITIONAL-TERMS.md) and [upstream notice](engines/CUSA01127/NOTICE).
+
+The separate P.T. importer adapts maxton’s LibOrbisPkg and the upstream extractor under [LGPL v3 or later](engines/CUSA01127/LICENSE-LibOrbisPkg.txt). Source revisions and rebuild instructions are in the P.T. build guide.
 
 ## OrbisPkgTool (MIT)
 

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <PublishAot>true</PublishAot><RuntimeFrameworkVersion>10.0.16</RuntimeFrameworkVersion>
+    <NativeLib>Shared</NativeLib>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(PortRoot)/installer/Extractor/Program.cs" Link="Extractor.cs"/>
+    <ProjectReference Include="$(LibOrbisSource)/LibOrbisPkg.Core/LibOrbisPkg.Core.csproj" />
+  </ItemGroup>
+</Project>

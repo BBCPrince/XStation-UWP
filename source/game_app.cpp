@@ -5,6 +5,7 @@
 // UWP owns the window/input; the TLOU native runtime and Dozen share this process.
 
 #include <windows.h>
+#include "pt_import.h"
 
 #include <windows.ui.xaml.media.dxinterop.h>
 
@@ -1423,6 +1424,33 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         CrashReport::Begin(localPath, std::to_string(sessionVersion.Major) + "." +
             std::to_string(sessionVersion.Minor) + "." + std::to_string(sessionVersion.Build) +
             "." + std::to_string(sessionVersion.Revision));
+        if(titleId==L"CUSA01127"){
+            std::wstring data;
+            for(const auto& dir:{installed,std::wstring(L"D:\\DevelopmentFiles\\XStation"),root}){
+                auto candidate=dir+L"\\Games\\"+titleId+L"\\GameData";
+                if(PtPkg::Ready(candidate)){data=candidate;break;}
+            }
+            if(data.empty()){
+                std::ifstream mounts(root+L"\\mounts.txt");
+                for(std::string text;std::getline(mounts,text);){
+                    std::wstring entry=to_hstring(text).c_str();
+                    if(entry.rfind(titleId+L"\t",0)!=0)continue;
+                    auto folder=entry.substr(titleId.size()+1);
+                    data=folder.substr(0,folder.find(L'\t'))+L"\\GameData";
+                    break;
+                }
+            }
+            if(data.empty() || !PtPkg::Ready(data)){Log("P.T. archives unavailable");return 2;}
+            HMODULE engine=LoadPackagedLibrary(L"Engines\\CUSA01127\\PTGame.dll",0);
+            using Run=int(*)(const wchar_t*,const wchar_t*);
+            Run play=engine?reinterpret_cast<Run>(GetProcAddress(engine,"PtRun")):nullptr;
+            if(!play){Log("P.T. engine load failed "+std::to_string(GetLastError()));return 3;}
+            XStationUsbFilesInstall();
+            Log("P.T. starting with native D3D12");
+            const int result=play(localPath.c_str(),data.c_str());
+            CrashReport::End("clean");
+            return result;
+        }
         CreateDirectoryW((localPath+L"\\tlou-bb194-user").c_str(),nullptr);
         CloseEarlierProcesses(root);
         // 2026-11-17 (other regions): a game prepared with another title's engine (its image matched) runs with it;

@@ -21,6 +21,7 @@
 #include <memory>
 #include <set>
 #include "pkg_extract.h"
+#include "pt_import.h"
 #include "pkg_keys.h"
 #include "third_party/miniz/miniz.h"
 
@@ -1021,6 +1022,11 @@ bool PkgReadInfo(const std::wstring& path, PkgInfo& info, std::wstring& error) {
 bool PkgReadParams(const std::wstring& path, PkgParams& out, std::wstring& error) {
     if (!Alg().ok) { error = L"Windows' crypto functions couldn't be opened."; return false; }
     Pkg pkg;
+    PkgInfo header;
+    if (PkgReadInfo(path,header,error) && PtPkg::Matches(header)) {
+        out = {"gd","01.00","01.00","P.T.","CUSA01127",{}};
+        return true;
+    }
     if (!pkg.OpenEntries(path, error)) return false;
     const Entry* e = pkg.Find(0x1000);
     if (!e || e->size > (1u << 20)) { error = L"The PKG has no param.sfo."; return false; }
@@ -1107,6 +1113,12 @@ bool PkgExtractGame(const std::vector<std::wstring>& paths, const std::wstring& 
                     const std::atomic<bool>* cancel, bool resume, std::wstring& error, uint64_t freeBytes, PkgShrink* shrink,
                     bool rewriteUpdates, const std::vector<std::string>* only) {
     if (!Alg().ok) { error = L"Windows' crypto functions couldn't be opened."; return false; }
+    if (paths.size()==1 && !only) {
+        PkgInfo header;
+        std::wstring ignored;
+        if (PkgReadInfo(paths.front(),header,ignored) && PtPkg::Matches(header))
+            return PtPkg::Copy(paths.front(),outDir,progress,cancel,error,freeBytes);
+    }
     // A shrinking convert that already cut these PKGs left <game folder>\.xstation-shrink: "<size before>\t<file name>" lines.
     const std::wstring statePath = outDir.substr(0, outDir.find_last_of(L'\\')) + L"\\.xstation-shrink";
     std::map<std::string, uint64_t> before;
@@ -1765,7 +1777,21 @@ struct PkgStream::Impl {
         spool.Fail();
     }
 
+    bool ptUpload = false;
     void Run() {
+        // P.T. needs a complete file. Use a transient spool, with no replacement of the original.
+        if (spool.Size()==PtPkg::size) {
+            uint8_t header[0x40 + sizeof(PtPkg::content)]{};
+            if (spool.Read(0,header,sizeof header) && PtPkg::Header(header)) {
+                const uint64_t avail=freeBytes?freeBytes():0;
+                if (avail && avail < PtPkg::size+PtPkg::required) {
+                    Fail(L"Insufficient space to stage and import P.T."); return;
+                }
+                ptUpload=true;
+                spool.AskKeep(keepPath);
+                return;
+            }
+        }
         Pkg pkg;
         std::wstring err;
         if (!pkg.OpenSource(&spool, err)) {
@@ -1987,6 +2013,29 @@ bool PkgStream::Append(const uint8_t* data, size_t n) {
 bool PkgStream::Finish(bool complete) {
     impl_->spool.Close(complete);
     impl_->worker.join();
+    if (impl_->ptUpload) {
+        const std::wstring part=impl_->keepPath+L".part";
+        bool ok=impl_->spool.FinishKeep() && complete;
+        auto& st=impl_->status;
+        const std::wstring target=impl_->gamesRoot+L"\\CUSA01127";
+        std::wstring err;
+        if (ok) {
+            CreateDirectoryFromAppW(impl_->gamesRoot.c_str(),nullptr);
+            CreateDirectoryFromAppW(target.c_str(),nullptr);
+            st.phase=1;
+            ok=PtPkg::Copy(part,target+L"\\GameData",&st.progress,nullptr,err,impl_->freeBytes?impl_->freeBytes():0);
+        }
+        DeleteFileFromAppW(part.c_str());
+        impl_->spool.RemoveAll();
+        if (!ok) {impl_->Fail(err.empty()?L"Incomplete P.T. upload.":err);return false;}
+        {
+            std::lock_guard<std::mutex> lock(st.lock);
+            st.target=target; st.titleId=L"CUSA01127"; st.title=L"P.T."; st.update=false;
+        }
+        std::ofstream(target+L"\\xstation-game.txt",std::ios::trunc)<<PtPkg::extracted;
+        st.phase=3;
+        return true;
+    }
     const int phase = impl_->status.phase;
     bool ok = complete && phase == 3;
     if (impl_->spool.KeepAsked()) {

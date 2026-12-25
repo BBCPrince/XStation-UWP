@@ -1,0 +1,8 @@
+/upstream/
+/builds/
+/uwp/obj/
+/uwp/bin/
+/uwp/XboxLayout/
+/uwp/shaders/
+/uwp/PtImport/obj/
+/uwp/PtImport/bin/

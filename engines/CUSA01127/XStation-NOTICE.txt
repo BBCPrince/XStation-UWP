@@ -1,0 +1,15 @@
+P.T. PC Port and Hallway Engine
+Copyright (C) 2026 LoreanXavier
+Built on Hallway Engine by LoreanXavier
+https://github.com/LoreanXavier/pt-pc
+
+XStation 0.1.4.519 is a modified Xbox UWP integration of P.T. PC Port 1.1.3.
+Changes include the UWP window, controller, presentation, status overlay,
+storage and import paths. See the P.T. license, additional terms and notice.
+The P.T. integration uses GPL version 3 or later with the upstream section 7 terms.
+LibOrbisPkg and its import wrapper use LGPL version 3 or later.
+
+Source and build instructions
+https://github.com/BBCPrince/XStation-UWP/tree/v0.1.4.519/engines/CUSA01127
+
+P.T. game content belongs to Konami. This package contains no game or DLC files.

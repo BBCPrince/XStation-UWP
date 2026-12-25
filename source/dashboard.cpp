@@ -37,12 +37,14 @@
 #include <vector>
 #include "dashboard.h"
 #include "transfer.h"
+#include "bloodborne_dlc.h"
 #include "usb_files.h"
 #include "crash_report.h"
 #ifdef XSTATION_REPORT_CONFIG
 #include "xstation_report_config.h"
 #endif
 #include "pkg_extract.h"
+#include "pt_import.h"
 #include "game_prepare.h"
 #include "tlou_assets.h"
 #include "bb_lite.h"
@@ -90,6 +92,7 @@ const Tested kTested[] = {
     {L"CUSA00900", L"About 59 FPS", L"Reduced quality"},
     {L"CUSA00552", L"About 30 FPS", L"Experimental"},
     {L"CUSA07408", L"About 15 FPS", L"Experimental"},
+    {L"CUSA01127", L"1080p / ~60 FPS", L"Playable"},
     {L"CUSA06409", L"Menu: ~60 FPS", L"Playable"},
     {L"CUSA08344", L"About 25 FPS", L"Playable"}, // 2026-11-18: intro ~28, chapter 1 22-25 FPS, looks right
     {L"CUSA02299", L"No gameplay yet", L"Crashes early"},
@@ -100,6 +103,7 @@ const Compatible kCompatible[] = {
     {L"CUSA02343", L"Uncharted: The Nathan Drake Collection", L"1.00, no update", L"Europe"},
     {L"CUSA00900", L"Bloodborne", L"1.09 (game + update 1.09)", L"US"},
     {L"CUSA00552", L"The Last of Us Remastered", L"1.00, no update", L"US"},
+    {L"CUSA01127", L"P.T.", L"1.00, no update", L"USA"},
     {L"CUSA06409", L"Minecraft: Story Mode", L"1.00, no update", L"Europe"},
     {L"CUSA08344", L"Detroit: Become Human", L"1.00, no update", L"US"},
     {L"CUSA07408", L"God of War", L"1.35 (game + update 1.35)", L"US"},
@@ -113,12 +117,13 @@ bool RunsAsApp() {
            Windows::System::MemoryManager::AppMemoryUsageLimit() < (2ull << 30);
 }
 
-bool HasFpsChoice(const std::wstring& title) { const auto id = GameEngineId(title); return id != L"CUSA07408" && id != L"CUSA02299"; }
+bool HasFpsChoice(const std::wstring& title) { const auto id = GameEngineId(title); return id != L"CUSA01127" && id != L"CUSA07408" && id != L"CUSA02299"; }
 bool HasFsrChoice(const std::wstring& title) { return GameEngineId(title) == L"CUSA00552"; }
 bool HasResolutionChoice(const std::wstring& title) { return GameEngineId(title) == L"CUSA00900"; }
 // 2026-11-17 (other regions): the engine folder of a title (its own, or the one its image matched).
 bool EngineExists(const std::wstring& package, const std::wstring& title) {
     const std::wstring dir = package + L"\\Engines\\" + GameEngineId(title);
+    if (title==L"CUSA01127") return GetFileAttributesW((dir+L"\\PTGame.dll").c_str())!=INVALID_FILE_ATTRIBUTES;
     const DWORD a1 = GetFileAttributesW((dir + L"\\tlou-uwp-runtime.dll").c_str()), a2 = GetFileAttributesW((dir + L"\\bb-uwp-runtime.dll").c_str());
     return a1 != INVALID_FILE_ATTRIBUTES || a2 != INVALID_FILE_ATTRIBUTES;
 }
@@ -260,7 +265,11 @@ int CheckPkgsCompatible(const std::vector<std::wstring>& pkgs, const std::wstrin
     CreateDirectoryFromAppW(scratch.c_str(), nullptr);
     static const std::vector<std::string> only{"eboot.bin", "sce_module/", "sce_sys/param.sfo"};
     int result = -1;
-    if (PkgExtractGame(pkgs, scratch, nullptr, nullptr, false, error, 0, nullptr, false, &only))
+    if(titleId==L"CUSA01127" && pkgs.size()==1) {
+        PkgInfo info;
+        result=0;
+        if(PkgReadInfo(pkgs.front(),info,error) && PtPkg::Matches(info)){engine=titleId;result=1;}
+    } else if (PkgExtractGame(pkgs, scratch, nullptr, nullptr, false, error, 0, nullptr, false, &only))
         result = GameMatchData(titleId, scratch, enginesRoot, engine, detail) ? 1 : 0;
     DeleteTreeFromApp(scratch);
     return result;
@@ -503,7 +512,8 @@ void ScanGames(const std::wstring& root, const std::wstring& package, const std:
         // Bloodborne's engine uses its 1.09 folder names.
         const bool update109 = Exists(g.folder + L"\\GameData109\\sce_sys\\param.sfo");
         const std::wstring sys = g.folder + (update109 ? L"\\GameData109\\sce_sys\\" : L"\\GameData\\sce_sys\\");
-        if (!Exists(sys + L"param.sfo")) continue;
+        bool ptReady = id==L"CUSA01127" && PtPkg::Ready(g.folder+L"\\GameData");
+        if (!ptReady && !Exists(sys + L"param.sfo")) continue;
         auto sfo = ReadSfo(sys + L"param.sfo");
         g.title = sfo.count("TITLE") ? Widen(sfo["TITLE"]) : id;
         g.version = sfo.count("APP_VER") ? Widen(sfo["APP_VER"]) : (sfo.count("VERSION") ? Widen(sfo["VERSION"]) : L"");
@@ -513,7 +523,8 @@ void ScanGames(const std::wstring& root, const std::wstring& package, const std:
         for (const wchar_t* name : {L"pic1.png", L"pic0.png", L"icon0.png"}) {
             if (Exists(sys + name)) { g.hero = name; break; }
         }
-        g.hasBoot = Exists(g.folder + (update109 ? L"\\GameBoot109\\boot-linked.bin" : L"\\GameBoot\\boot-linked.bin"));
+        if(ptReady){g.title=L"P.T.";g.version=L"1.00";}
+        g.hasBoot = ptReady || Exists(g.folder + (update109 ? L"\\GameBoot109\\boot-linked.bin" : L"\\GameBoot\\boot-linked.bin"));
         g.copying = Exists(g.folder + L"\\.xstation-copying");
         g.hasEngine = EngineExists(package, id);
         std::ifstream info(g.folder + L"\\xstation-game.txt");
@@ -780,6 +791,7 @@ struct DashApp : ApplicationT<DashApp> {
     Border playButton{nullptr}, details{nullptr}, fpsButton{nullptr}, upscaleButton{nullptr};
     // XStation (2026-11-15): the Details view (confirm questions still use detailsText).
     StackPanel detailsView{nullptr};
+    HyperlinkButton ptAttribution{nullptr};
     TextBlock dTitle{nullptr}, dSub{nullptr}, dFolder{nullptr}, dSaves{nullptr}, dEngine{nullptr}, dBoot{nullptr}, dCpu{nullptr},
         dStatus{nullptr};
     Border dStatusBox{nullptr};
@@ -951,6 +963,13 @@ struct DashApp : ApplicationT<DashApp> {
         head.Spacing(2);
         head.Children().Append(dTitle);
         head.Children().Append(dSub);
+        ptAttribution = HyperlinkButton();
+        ptAttribution.Content(box_value(L"Built on Hallway Engine by LoreanXavier"));
+        ptAttribution.NavigateUri(Uri(L"https://github.com/LoreanXavier/pt-pc"));
+        ptAttribution.FontSize(15);
+        ptAttribution.Padding(Thickness{0, 2, 0, 2});
+        ptAttribution.Visibility(Visibility::Collapsed);
+        head.Children().Append(ptAttribution);
         detailsView.Children().Append(head);
         detailsView.Children().Append(Divider());
         Grid info;
@@ -1578,6 +1597,13 @@ struct DashApp : ApplicationT<DashApp> {
         ScanGames(package + L"\\Games", package, local, games);
         const size_t before = games.size();
         ScanGames(dataRoot + L"\\Games", package, local, games);
+        // P.T. can also live in LocalState when the Xbox development drive is low.
+        if (local != dataRoot && PtPkg::Ready(local+L"\\Games\\CUSA01127\\GameData") &&
+                std::none_of(games.begin(),games.end(),[](const Game& g){return g.id==L"CUSA01127";})) {
+            std::vector<Game> localGames;
+            ScanGames(local+L"\\Games",package,local,localGames);
+            for(auto& entry:localGames)if(entry.id==L"CUSA01127")games.push_back(std::move(entry));
+        }
         for (size_t i = before; i < games.size(); ++i) games[i].removable = true;
         // Mounted games (a copy on the Xbox wins: its id is skipped here).
         auto mounts = ReadMounts();
@@ -1699,6 +1725,14 @@ struct DashApp : ApplicationT<DashApp> {
             }
             Grid over;
             Grid bar{nullptr};
+            if (g.id==L"CUSA01127" && g.icon.empty()) {
+                tile.Background(Solid(255, 10, 12, 14));
+                auto letters=Text(L"P.T.", 27, White(245));
+                letters.FontWeight(Windows::UI::Text::FontWeights::Bold());
+                letters.HorizontalAlignment(HorizontalAlignment::Center);
+                letters.VerticalAlignment(VerticalAlignment::Center);
+                over.Children().Append(letters);
+            }
             if (g.mounted) {
                 Border chip;
                 chip.Background(Solid(220, 10, 16, 28));
@@ -1718,7 +1752,7 @@ struct DashApp : ApplicationT<DashApp> {
                 over.Children().Append(track);
                 SetBar(bar, g.id == CopyId() && copyTotal ? double(copyDone) / double(copyTotal) : 0.0);
             }
-            if (g.mounted || g.copying) tile.Child(over);
+            if (over.Children().Size()) tile.Child(over);
             tileBars.push_back(bar);
             tileRow.Children().Append(tile);
         }
@@ -2001,7 +2035,8 @@ struct DashApp : ApplicationT<DashApp> {
         if (heroChanged) ShowHero(g);
         if (detailsOpen && detailsView) {
             dTitle.Text(g.title);
-            dSub.Text(g.id + (g.version.empty() ? L"" : L"   \u00B7   Version " + g.version) + L"   \u00B7   " + FormatBytes(g.bytes) +
+            ptAttribution.Visibility(g.id==L"CUSA01127" ? Visibility::Visible : Visibility::Collapsed);
+            dSub.Text(g.id + (g.id==L"CUSA00900"?BloodborneDlc::Summary(local):L"") + (g.version.empty() ? L"" : L"   \u00B7   Version " + g.version) + L"   \u00B7   " + FormatBytes(g.bytes) +
                       (g.mounted ? L"   \u00B7   On a USB drive" : L""));
             dFolder.Text(g.folder);
             dSaves.Text(SaveFolder(local, g.id));
@@ -2033,7 +2068,7 @@ struct DashApp : ApplicationT<DashApp> {
         wifiStarted = true;
         constexpr int port = 8765;
         SetTransferEngines(package + L"\\Engines");
-        if (!StartTransferServer(dataRoot, pairing, port)) {
+        if (!StartTransferServer(dataRoot, pairing, port, local)) {
             wifiAddressText.Text(L"Wi-Fi isn't available");
             wifiCodeText.Text(L"—");
             wifiStatusText.Text(L"The transfer couldn't start on this network.");
@@ -2068,6 +2103,7 @@ struct DashApp : ApplicationT<DashApp> {
             if (!item.updatePath.empty())
                 return L"PKG:  " + item.title + L"   (" + item.id + L")   game + update " + VersionText(item.updateVersion) + L"   " +
                        FormatBytes(item.bytes + item.updateBytes) + L"   A converts both";
+            if(item.category=="ac")return item.title+L"   Bloodborne DLC   A installs it";
             const std::wstring kind = item.category == "gp" ? L"update" : item.category == "gd" ? L"game" : L"PKG";
             return L"PKG:  " + item.title + (item.id.empty() ? L"" : L"   (" + item.id + L")") + L"   " + kind +
                    (item.version.empty() ? L"" : L" " + item.version) + L"   " + FormatBytes(item.bytes) + L"   A converts it";
@@ -2149,6 +2185,10 @@ struct DashApp : ApplicationT<DashApp> {
                 sub += L" \u00B7 needs its update " + VersionText(needed) + L" PKG on this drive too";
             } else if (item.category == "gp" && needed.empty() && GamePrepareSupported(GameEngineId(item.id))) {
                 sub = L"PKG \u00B7 " + FormatBytes(item.bytes) + L" \u00B7 not needed: XStation plays this game with no update";
+            }
+            if(item.category=="ac"){
+                chip=L"DLC";
+                sub=item.id==L"CUSA00900"?L"Bloodborne 1.09   •   A installs this add-on":L"Unsupported add-on";
             }
             // 2026-11-18: the check from the game files (StartCompatChecks), shown before anything is converted.
             if (item.category == "gd") {
@@ -2428,7 +2468,13 @@ struct DashApp : ApplicationT<DashApp> {
                         item.bytes = (uint64_t(f.nFileSizeHigh) << 32) | f.nFileSizeLow;
                         PkgParams params;
                         std::wstring perr;
-                        if (PkgReadParams(item.path, params, perr)) {
+                        std::vector<uint8_t> dlc;
+                        const auto* addon = item.bytes==BloodborneDlc::Bytes && BloodborneDlc::Read(item.path,dlc) ?
+                            BloodborneDlc::Identify(dlc):nullptr;
+                        if(addon){
+                            item.title=BloodborneDlc::Wide(addon->title);
+                            item.id=L"CUSA00900";item.category="ac";item.version=L"01.00";
+                        } else if (PkgReadParams(item.path, params, perr)) {
                             item.title = FromUtf8(params.title);
                             item.id = FromUtf8(params.titleId);
                             item.category = params.category;
@@ -2451,14 +2497,16 @@ struct DashApp : ApplicationT<DashApp> {
                     const std::wstring folder = holder + L"\\" + id;
                     const bool update109 = Exists(folder + L"\\GameData109\\sce_sys\\param.sfo");
                     const std::wstring sfo = folder + (update109 ? L"\\GameData109\\sce_sys\\param.sfo" : L"\\GameData\\sce_sys\\param.sfo");
-                    if (!Exists(sfo)) continue;
+                    const bool isPT = id==L"CUSA01127" && PtPkg::Ready(folder+L"\\GameData");
+                    if (!isPT && !Exists(sfo)) continue;
                     UsbItem item;
                     item.id = id;
                     item.name = id;
                     item.path = folder;
                     auto values = ReadSfo(sfo);
                     item.title = values.count("TITLE") ? Widen(values["TITLE"]) : id;
-                    item.prepared = Exists(folder + (update109 ? L"\\GameBoot109\\boot-linked.bin" : L"\\GameBoot\\boot-linked.bin"));
+                    if(isPT){item.title=L"P.T.";item.version=L"1.00";}
+                    item.prepared = isPT || Exists(folder + (update109 ? L"\\GameBoot109\\boot-linked.bin" : L"\\GameBoot\\boot-linked.bin"));
                     std::ifstream info(folder + L"\\xstation-game.txt");
                     if (info) info >> item.bytes;
                     const std::wstring icon = folder + (update109 ? L"\\GameData109\\sce_sys\\icon0.png" : L"\\GameData\\sce_sys\\icon0.png");
@@ -2784,6 +2832,12 @@ struct DashApp : ApplicationT<DashApp> {
 
     void ConvertUsbSelected(bool useUp = false) {
         const UsbItem item = usb[usbSelected];
+        if(item.category=="ac"){
+            std::vector<uint8_t> data;
+            if(!BloodborneDlc::Read(item.path,data)) usbStatus=L"Cannot read this DLC package.";
+            else BloodborneDlc::Install(local,data,usbStatus);
+            RefreshUsb();return;
+        }
         if (item.id.empty()) { usbStatus = L"XStation can't read this PKG: " + item.name; RefreshUsb(); return; }
         for (const wchar_t c : item.id) if (!iswalnum(c)) { usbStatus = L"This PKG's title ID isn't usable."; RefreshUsb(); return; }
         std::vector<std::wstring> pkgs;
