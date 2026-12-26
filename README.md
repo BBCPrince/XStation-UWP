@@ -8,7 +8,7 @@ XStation provides a console dashboard, game details and settings, USB discovery,
 
 **[Download the latest XStation release for Xbox](https://github.com/BBCPrince/XStation-UWP/releases/latest)**
 
-**New in 0.1.4.519** — P.T. and Bloodborne DLC support. Import your own files through **Add Game** over Wi-Fi or USB.
+**New in 0.1.4.520** - Fixed controller input delay in Bloodborne. The game now reads the latest controller state each time it requests input.
 
 **P.T.** uses the US demo CUSA01127 v1.00. Allow 3 GiB for import. No game update is required.
 

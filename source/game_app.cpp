@@ -64,6 +64,7 @@
 #include "xbox_test_input.h"
 #include "xbox_profile_snapshot.h"
 #include "uwp_host.h"
+#include "live_pad.h"
 #include "runtime_text_input.h"
 #include "dependency_names.h"
 #include "cxx_imports.h"
@@ -674,6 +675,19 @@ struct App : ApplicationT<App> {
     std::atomic<uint32_t> keys{0}, keyboardButtons{0}, keyboardPressed{0};
 
     std::mutex inputMutex;
+    IGamepad livePad{nullptr};
+    // Aggregate only. No controller readings or file I/O in the game callback.
+    std::atomic<uint64_t> liveReads{}, liveErrors{}, liveNanos{};
+    uint64_t lastPadStats{};
+    void UpdatePadStats(uint64_t now) {
+        if (!lastPadStats) { lastPadStats=now; return; }
+        if (now-lastPadStats < 5000) return;
+        const auto elapsed=now-lastPadStats;
+        lastPadStats=now;
+        const auto n=liveReads.exchange(0), bad=liveErrors.exchange(0), ns=liveNanos.exchange(0);
+        if(n || bad) Log("live_pad520 ms="+std::to_string(elapsed)+" reads="+std::to_string(n)+
+            " failed="+std::to_string(bad)+" mean_ns="+std::to_string(n?ns/n:0));
+    }
     std::mutex textMutex;
     std::atomic<int> textState{0}; // 0 idle, 1 visible/pending, 2 confirmed, 3 cancelled
     std::string textResult;
@@ -821,7 +835,22 @@ struct App : ApplicationT<App> {
         auto* self = static_cast<App*>(context);
 
         if (self->textState.load()!=0) { *output=BbUwpPad{0,128,128,128,128,0,0,1,0}; return; }
-        { std::scoped_lock lock(self->inputMutex); *output = self->pad; }
+        IGamepad device{nullptr};
+        {
+            std::scoped_lock lock(self->inputMutex);
+            *output = self->pad;
+            if (bbEngine) device=self->livePad;
+        }
+        // Never hold the host mutex over a call into Windows.Gaming.Input.
+        if (device) {
+            const auto start=std::chrono::steady_clock::now();
+            const bool ok=XsPad::Read(device,*output);
+            const auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now()-start).count();
+            self->liveNanos.fetch_add(ns,std::memory_order_relaxed);
+            if(!ok) self->liveErrors.fetch_add(1,std::memory_order_relaxed);
+            self->liveReads.fetch_add(1,std::memory_order_relaxed);
+        }
 
         const uint32_t held = self->keys.load();
 
@@ -890,55 +919,39 @@ struct App : ApplicationT<App> {
 
         BbUwpPad next{0,128,128,128,128,0,0,1,0};
 
-        const auto controllers = Gamepad::Gamepads();
+        IGamepad selected{nullptr};
+        try {
+            const auto controllers = Gamepad::Gamepads();
 
-        static uint32_t previousCount=UINT32_MAX;
-        const auto controllerCount=controllers.Size();
-        if (controllerCount!=previousCount) {
-            previousCount=controllerCount;
-            Log("gamepad_count="+std::to_string(controllerCount));
-        }
-
-        if (controllers.Size()) {
-
-            const auto reading = controllers.GetAt(0).GetCurrentReading();
-
-            // Bounded evidence that physical gamepad buttons reach the host.
-            static uint32_t previousButtons=0;
-            static unsigned buttonReports=0;
-            const auto physicalButtons=static_cast<uint32_t>(reading.Buttons);
-            if (physicalButtons!=previousButtons) {
-                previousButtons=physicalButtons;
-                if (buttonReports<16) {
-                    ++buttonReports;
-                    Log("gamepad_buttons="+std::to_string(physicalButtons));
-                }
+            static uint32_t previousCount=UINT32_MAX;
+            const auto controllerCount=controllers.Size();
+            if (controllerCount!=previousCount) {
+                previousCount=controllerCount;
+                Log("gamepad_count="+std::to_string(controllerCount));
             }
 
-            const auto map = [&](GamepadButtons button, uint32_t ps4) { if ((reading.Buttons & button) != GamepadButtons::None) next.buttons |= ps4; };
+            if (controllers.Size()) {
 
-            map(GamepadButtons::A,0x4000); map(GamepadButtons::B,0x2000); map(GamepadButtons::X,0x8000); map(GamepadButtons::Y,0x1000);
+                selected = controllers.GetAt(0);
+                const auto reading = selected.GetCurrentReading();
 
-            map(GamepadButtons::Menu,8); map(GamepadButtons::View,0x100000);
+                // Bounded evidence that physical gamepad buttons reach the host.
+                static uint32_t previousButtons=0;
+                static unsigned buttonReports=0;
+                const auto physicalButtons=static_cast<uint32_t>(reading.Buttons);
+                if (physicalButtons!=previousButtons) {
+                    previousButtons=physicalButtons;
+                    if (buttonReports<16) {
+                        ++buttonReports;
+                        Log("gamepad_buttons="+std::to_string(physicalButtons));
+                    }
+                }
 
-            map(GamepadButtons::LeftShoulder,0x400); map(GamepadButtons::RightShoulder,0x800);
-
-            map(GamepadButtons::LeftThumbstick,2); map(GamepadButtons::RightThumbstick,4);
-
-            map(GamepadButtons::DPadUp,16); map(GamepadButtons::DPadRight,32); map(GamepadButtons::DPadDown,64); map(GamepadButtons::DPadLeft,128);
-
-            const auto axis = [](double value) { return static_cast<uint8_t>(std::clamp(std::lround(128 + value * 127),0L,255L)); };
-
-            next.left_x=axis(reading.LeftThumbstickX); next.left_y=axis(-reading.LeftThumbstickY);
-
-            next.right_x=axis(reading.RightThumbstickX); next.right_y=axis(-reading.RightThumbstickY);
-
-            next.l2=static_cast<uint8_t>(reading.LeftTrigger*255); next.r2=static_cast<uint8_t>(reading.RightTrigger*255);
-
-            if (next.l2 > 128) next.buttons|=0x100;
-
-            if (next.r2 > 128) next.buttons|=0x200;
-
+                next = XsPad::Map(reading);
+            }
+        } catch (const winrt::hresult_error&) {
+            selected=nullptr;
+            next=XsPad::Neutral();
         }
 
 #ifndef XSTATION_PUBLIC
@@ -972,6 +985,7 @@ struct App : ApplicationT<App> {
             }
         }
         if (now<testInputUntil) {
+            selected=nullptr; // Keep the existing combined developer input for this interval.
             next.buttons|=testInput.buttons;
             if(testInput.axes[0]!=128)next.left_x=testInput.axes[0];
             if(testInput.axes[1]!=128)next.left_y=testInput.axes[1];
@@ -981,7 +995,9 @@ struct App : ApplicationT<App> {
             next.r2=std::max(next.r2,testInput.axes[5]);
         }
 #endif
-        std::scoped_lock lock(inputMutex); pad=next;
+        std::scoped_lock lock(inputMutex);
+        pad=next;
+        if (bbEngine) livePad=std::move(selected);
 
     }
 
@@ -1281,7 +1297,9 @@ struct App : ApplicationT<App> {
             const ULONGLONG tick=GetTickCount64();
             const auto pads=Gamepad::Gamepads();
             const uint32_t both=static_cast<uint32_t>(GamepadButtons::View)|static_cast<uint32_t>(GamepadButtons::Menu);
-            const bool held=pads.Size()&&(static_cast<uint32_t>(pads.GetAt(0).GetCurrentReading().Buttons)&both)==both;
+            bool held=false;
+            try { held=pads.Size()&&(static_cast<uint32_t>(pads.GetAt(0).GetCurrentReading().Buttons)&both)==both; }
+            catch (const winrt::hresult_error&) { held=false; }
             if(!held) heldSince=0;
             else if(!heldSince) heldSince=tick;
             else if(tick-heldSince>=3000){ Log("xstation_return_to_dashboard=true"); heldSince=0; ReturnToDashboard(); return; }
@@ -1328,6 +1346,7 @@ struct App : ApplicationT<App> {
             }
         }
         PollController();
+        if (bbEngine) UpdatePadStats(GetTickCount64());
 
         const auto now=GetTickCount64(), usage=Windows::System::MemoryManager::AppMemoryUsage(), limit=Windows::System::MemoryManager::AppMemoryUsageLimit();
 
