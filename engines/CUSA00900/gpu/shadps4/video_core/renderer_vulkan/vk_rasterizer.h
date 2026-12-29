@@ -269,11 +269,82 @@ private:
         u64 generation = ~0ull;
         u64 scene_generation = 0; ///< SceneTargets::Generation of the proxy views
         u32 count = 0;
+        u32 used = 0; ///< TextureSetTable: its clock at the last use
         static constexpr u32 MaxImages = 16; ///< larger sets are not memoized
         std::array<u64, MaxImages> hashes{};
         std::array<TextureSetEntry, MaxImages> entries{};
     };
-    std::array<TextureSet, 32768> texture_sets{};
+    static_assert(sizeof(TextureSet) == 936);
+    /// XStation 2026-12-28: the memo was an array of 32768 sets (29 MiB) of which a scene uses one or two thousand.
+    /// The slots of the keys are the same, but only a slot in use owns a set, and past `Enough` sets one that was not
+    /// used for a long time (half a minute of draws) moves to the new slot.
+    class TextureSetTable {
+    public:
+        static constexpr u32 Places = 32768;
+        TextureSetTable() {
+            chunks[0] = std::make_unique<TextureSet[]>(Chunk); // the first set stays empty: slots without one
+        }
+        [[nodiscard]] static constexpr u64 size() noexcept {
+            return Places;
+        }
+        /// For looking only: the set of a slot, or the empty one.
+        [[nodiscard]] const TextureSet& Peek(u64 slot) const noexcept {
+            return At(index[slot]);
+        }
+        /// The set of a slot, a new one if it has none. A call on purpose: its users keep their trained profile.
+        [[gnu::noinline]] TextureSet& Use(u64 slot) noexcept {
+            if (!(++uses & 0xffff)) {
+                ++clock;
+            }
+            u32 at = index[slot];
+            if (!at) [[unlikely]] {
+                at = Take(slot);
+            }
+            auto& set = At(at);
+            if (set.used != clock) {
+                set.used = clock;
+            }
+            return set;
+        }
+        [[nodiscard]] u32 Sets() const noexcept {
+            return count - 1;
+        }
+        u64 moved = 0; ///< sets that changed their slot
+
+    private:
+        static constexpr u32 Chunk = 256, Enough = 4096, Old = 64;
+        [[nodiscard]] TextureSet& At(u32 at) const noexcept {
+            return chunks[at / Chunk][at % Chunk];
+        }
+        [[gnu::noinline]] u32 Take(u64 slot) noexcept {
+            u32 at = 0;
+            for (u32 n = 0; n < 64 && count > Enough && !at; ++n) {
+                hand = hand + 1 < count ? hand + 1 : 1;
+                if (clock - At(hand).used >= Old) {
+                    at = hand;
+                }
+            }
+            if (at) {
+                index[owner[at]] = 0;
+                At(at) = TextureSet{};
+                ++moved;
+            } else {
+                at = count++;
+                if (auto& chunk = chunks[at / Chunk]; !chunk) {
+                    chunk = std::make_unique<TextureSet[]>(Chunk);
+                }
+            }
+            owner[at] = static_cast<u16>(slot);
+            index[slot] = static_cast<u16>(at);
+            return at;
+        }
+        std::array<u16, Places> index{};     ///< slot -> set, 0: none
+        std::array<u16, Places + 1> owner{}; ///< set -> slot
+        std::array<std::unique_ptr<TextureSet[]>, Places / Chunk + 1> chunks{};
+        u32 count = 1, hand = 0, clock = 0;
+        u64 uses = 0;
+    };
+    TextureSetTable texture_sets;
     u64 texture_set_hits = 0, texture_set_misses = 0;
     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
     /// Returns true when the stage's images were bound from the memo.

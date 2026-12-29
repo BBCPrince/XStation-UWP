@@ -13,6 +13,7 @@
 #include "bbport_process_memory.h"
 #include <vulkan/vulkan_format_traits.hpp>
 #include "xs_transfer.h"
+#include "zero_split.h"
 #include "pressure473.h"
 #include "stream475.h"
 #include <vector>
@@ -862,6 +863,12 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     // Depth and multisampled images: a clear. All others (compressed ones too): a copy from a zeroed buffer
     // (images over 16 MiB are never in a shared block: VMA gives them their own above half a 16 MiB block).
     constexpr vk::DeviceSize kZeroBytes = 16ull << 20;
+    // XStation 2026-12-28: the buffer of zeros has 4 MiB (was 16, for good); a larger level is filled in pieces.
+    static const vk::DeviceSize kZeroBuffer = [] {
+        const char* test = std::getenv("XS_ZERO_KB"); // tests: a smaller one, so that every size is split
+        const auto kib = test ? std::strtoull(test, nullptr, 10) : 0;
+        return kib >= 64 && kib <= 16384 ? vk::DeviceSize(kib) << 10 : vk::DeviceSize(4) << 20;
+    }();
     const bool depth = bool(aspect_mask & (vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil));
     const bool multisampled = image_ci.samples != vk::SampleCountFlagBits::e1;
     const bool by_clear = depth || multisampled;
@@ -878,7 +885,7 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
             if (!zero_buffer) {
                 const VkBufferCreateInfo buffer_ci{
                     .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                    .size = kZeroBytes,
+                    .size = kZeroBuffer,
                     .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                 };
                 const VmaAllocationCreateInfo zero_ci{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
@@ -903,10 +910,27 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
                 for (u32 level = 0; level < image_ci.mipLevels; ++level) {
                     // All bytes in this source are zero. A different stride is safe
                     // for each mip as long as the entire region fits in the buffer.
-                    const auto layout = XsTransfer::Plan(std::max(extent.width >> level, 1u),
-                        std::max(extent.height >> level, 1u), std::max(extent.depth >> level, 1u),
+                    const u32 level_width = std::max(extent.width >> level, 1u);
+                    const u32 level_height = std::max(extent.height >> level, 1u);
+                    const u32 level_depth = std::max(extent.depth >> level, 1u);
+                    const auto layout = XsTransfer::Plan(level_width, level_height, level_depth,
                         image_ci.arrayLayers, blockBytes, block[0], block[1]);
-                    const bool padded = block[2] == 1 && layout.size && layout.size <= kZeroBytes;
+                    const bool padded = block[2] == 1 && layout.size && layout.size <= kZeroBuffer;
+                    if (!padded) {
+                        const bool split = block[2] == 1 && XsZero::Split(level_width, level_height, level_depth,
+                            image_ci.arrayLayers, blockBytes, block[0], block[1], kZeroBuffer, [&](const XsZero::Piece& p) {
+                                copies.push_back(vk::BufferImageCopy{
+                                    .bufferOffset = 0,
+                                    .bufferRowLength = p.layout.row,
+                                    .bufferImageHeight = p.layout.height,
+                                    .imageSubresource{aspect_mask, level, p.layer, p.layers},
+                                    .imageOffset{0, s32(p.y), s32(p.z)},
+                                    .imageExtent{level_width, p.height, p.depth},
+                                });
+                            });
+                        ASSERT_MSG(split, "No way to zero a level of {}x{}x{}", level_width, level_height, level_depth);
+                        continue;
+                    }
                     copies.push_back(vk::BufferImageCopy{
                         .bufferOffset = 0,
                         .bufferRowLength = padded ? layout.row : 0u,

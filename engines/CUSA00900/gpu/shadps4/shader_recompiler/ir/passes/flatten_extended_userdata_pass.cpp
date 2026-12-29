@@ -32,7 +32,19 @@ extern thread_local const std::vector<unsigned>* g_shader_fake_flat;
 
 using namespace Xbyak::util;
 
-static Xbyak::CodeGenerator g_srt_codegen(32_MB);
+// 2026-12-26: 32 MiB of addresses, memory only as far as code was written (all of it was claimed at start; a
+// session writes 1 to 3 MiB). See xs_code_memory.cpp.
+extern "C" unsigned char* xs525_code_reserve(size_t bytes);
+extern "C" size_t xs525_code_commit(unsigned char* base, size_t have, size_t want, size_t limit);
+static unsigned char* const g_srt_memory = xs525_code_reserve(32_MB);
+static Xbyak::CodeGenerator g_srt_codegen(32_MB, g_srt_memory);
+static size_t g_srt_ready = 0;
+static void SrtRoom(size_t bytes) {
+    const size_t want = g_srt_codegen.getSize() + bytes;
+    if (want > g_srt_ready) {
+        g_srt_ready = xs525_code_commit(g_srt_memory, g_srt_ready, want, 32_MB);
+    }
+}
 static const u8* g_srt_codegen_start = nullptr;
 
 namespace {
@@ -60,6 +72,7 @@ namespace Shader {
 
 PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
     RegisterSrtWalkerFaultHandler();
+    SrtRoom(size + 4096);
     const auto func_addr = (PFN_SrtWalker)g_srt_codegen.getCurr();
     g_srt_codegen.db(ptr, size);
     g_srt_codegen.ready();
@@ -716,6 +729,9 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
     // Register the signal handler for SRT walker, if not already registered
     RegisterSrtWalkerFaultHandler();
 
+    if (!g_shader_prebuild_test) {
+        SrtRoom(512_KB);
+    }
     info.srt_info.walker_func = c.getCurr<PFN_SrtWalker>();
     pass_info.dst_off_dw = NUM_USER_DATA_REGS;
     ASSERT(pass_info.dst_off_dw == info.srt_info.flattened_bufsize_dw);

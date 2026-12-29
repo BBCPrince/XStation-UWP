@@ -117,6 +117,51 @@ static u64 reduced_images = 0, reduced_bytes = 0, reduced_replaced = 0;
 
 // Only the native objects move across threads. Scheduling, guest protection,
 // texture-cache slots, aliasing and twin bookkeeping remain on their owner.
+// 2026-12-26 (memory audit): nearly empty texture blocks. Compressed textures share memory blocks of 16 MiB, and one
+// 64 KiB texture keeps a whole block: in one measured run 13 blocks held 21 MiB of textures, and in a longer play the
+// part of the DirectX memory that is nobody's grew to about 400 MiB, at which the cache throws away textures by
+// age, which frees textures but no blocks. The place of a small texture was also handed to the next one of its shape
+// (Returned472), so such a block could stay for good. Now a texture in a nearly empty block gives its place back for real,
+// and the last few of the emptiest block leave a few at a time: the next use makes them again from game memory, in a
+// fuller block. texture-holes.txt in the user folder: 0 off, 1 on (default), 2 only measures.
+extern "C" int xs_range_in_ram525(uintptr_t at, u64 size);
+namespace Holes525 {
+struct Block {
+    u64 size{}, used{}, last{}, first{}, grown{};
+    u32 count{}, stuck{}, back{};
+};
+std::unordered_map<VkDeviceMemory, Block> blocks;     // under the texture cache's lock
+VkDeviceMemory target{};
+u64 next{}, report{}, since{}, given_up{}, sent{}, moved{}, moved_bytes{}, emptied{}, paged{}, looks{}, look_us{}, kept_place{};
+std::mutex lock;
+std::vector<VkDeviceMemory> sparse;                    // under lock: Retire reads it from a deferred operation
+int Mode() {
+    static const int mode = [] {
+        int m = 1;
+        if (const char* root = std::getenv("BB_GPU_USER_DIR"); root && *root) {
+            const auto path = std::string(root) + "\\texture-holes.txt";
+            if (auto* f = std::fopen(path.c_str(), "rb")) {
+                const int c = std::fgetc(f);
+                std::fclose(f);
+                if (c >= '0' && c <= '2') m = c - '0';
+            }
+        }
+        std::printf("XsHoles525 mode=%d\n", m);
+        return m;
+    }();
+    return mode;
+}
+bool Leaving(const UniqueImage& image) {
+    if (Mode() != 1 || !image.allocation) return false;
+    VmaAllocationInfo2 info{};
+    vmaGetAllocationInfo2(image.allocator, image.allocation, &info);
+    std::scoped_lock guard{lock};
+    const bool leaves = std::ranges::find(sparse, info.allocationInfo.deviceMemory) != sparse.end();
+    if (leaves) ++kept_place;
+    return leaves;
+}
+} // namespace Holes525
+
 namespace {
 struct FinishedImages459 {
     struct Job {
@@ -222,7 +267,7 @@ struct FinishedImages459 {
         if(queued>=jobs.size() || bytes+amount>budget){++full;return;}
         size_t i=0;
         for(const auto id:b.image_view_ids)item->views[i++]=std::move(slots[id].image_view);
-        if(Eligible472(source) && XsPressure473::policy(mem.available_commit,mem.app_info_valid,
+        if(!Holes525::Leaving(b.image) && Eligible472(source) && XsPressure473::policy(mem.available_commit,mem.app_info_valid,
                                                        XsPressure473::enabled()).target)
             item->recycle=&rt;
         item->image=std::move(b.image);
@@ -1257,8 +1302,36 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     return slot_images[image_id].FindView(desc.view_info, false);
 }
 
+// A large depth-only picture with one level and one layer, tiled: a shadow map. Only the GPU makes one, and this port never writes it back to game memory,
+// so what lies there is never the picture (zeros after a start, other things' leftovers later).
+static bool XsShadowMap(const Image& image) {
+    const auto& i = image.info;
+    return i.guest_size >= 16_MB && i.props.is_depth && !i.props.has_stencil && !i.props.is_volume && i.props.is_tiled &&
+           i.resources.levels == 1 && i.resources.layers == 1 && i.num_samples <= 1 && image.backing;
+}
+
 void TextureCache::RefreshImage(Image& image) {
     if (False(image.flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
+        return;
+    }
+    if (XsShadowMap(image)) {
+        const bool fresh = image.backing->state.layout == vk::ImageLayout::eUndefined;
+        static u64 cleared = 0, kept = 0;
+        if (fresh) { // zeros: what a load after a start contained
+            scheduler.EndRendering();
+            runtime.Transit(&image, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eClear, vk::AccessFlagBits2::eTransferWrite);
+            runtime.FlushBarriers();
+            scheduler.Record([target = image.GetImage()](vk::CommandBuffer cmdbuf) {
+                const vk::ClearDepthStencilValue zero{0.0f, 0};
+                const vk::ImageSubresourceRange all{vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1};
+                cmdbuf.clearDepthStencilImage(target, vk::ImageLayout::eTransferDstOptimal, zero, all);
+            });
+            ++cleared;
+        } else ++kept;
+        if (fresh ? cleared <= 200 : (kept <= 20 || kept % 1000 == 0))
+            std::printf("XsShadow tick=%llu %s cleared=%llu kept=%llu at=%llx MiB=%llu flags=%x drawn=%d\n", (unsigned long long)BbProcessMemory::TickMilliseconds(), fresh ? "new" : "same",
+                        (unsigned long long)cleared, (unsigned long long)kept, (unsigned long long)image.info.guest_address, (unsigned long long)(image.info.guest_size >> 20), unsigned(image.flags), int(image.usage.depth_target));
+        image.flags &= ~ImageFlagBits::Dirty;
         return;
     }
     BbStats::Timer timer{BbStats::t_refresh};
@@ -1996,6 +2069,150 @@ void TextureCache::GarbageCollectImages() {
         }
         if (made>=8) pause_until=xs_now+250;
         last_evicted=xs_evicted;
+    }
+    if (Holes525::Mode() && xs_now >= Holes525::next) { // see Holes525 above
+        namespace H = Holes525;
+        H::next = xs_now + 250;
+        const auto began = std::chrono::steady_clock::now();
+        for (auto& entry : H::blocks) {
+            entry.second.last = entry.second.used;
+            entry.second.used = 0;
+            entry.second.count = entry.second.stuck = 0;
+        }
+        const auto place = [&](const Image& image) -> VkDeviceMemory {
+            if (!image.info.props.is_block || !image.backing || !image.backing->image.allocation) return VK_NULL_HANDLE;
+            VmaAllocationInfo2 a{};
+            vmaGetAllocationInfo2(instance.GetAllocator(), image.backing->image.allocation, &a);
+            if (a.dedicatedMemory || a.blockSize < 8_MB) return VK_NULL_HANDLE;
+            auto& b = H::blocks[a.allocationInfo.deviceMemory];
+            b.size = a.blockSize;
+            return a.allocationInfo.deviceMemory;
+        };
+        const auto movable = [&](const Image& image) {
+            return image.backing_images.size() == 1 && image.usage.texture && !image.usage.storage && !image.usage.render_target &&
+                   !image.usage.depth_target && !image.usage.vo_surface && !image.scene_proxy && !image.binding.is_bound &&
+                   !image.binding.is_target && image.info.guest_address &&
+                   False(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::GpuDirty));
+        };
+        lru_cache.ForEachItemBelow(gc_tick + 1, [&](ImageId id) {
+            const Image& image = slot_images[id];
+            if (const auto memory = place(image)) {
+                auto& b = H::blocks[memory];
+                b.used += image.backing->image.size_bytes;
+                ++b.count;
+                b.stuck += !movable(image);
+            }
+        });
+        u64 held = 0, used = 0;
+        for (auto it = H::blocks.begin(); it != H::blocks.end();) {
+            auto& b = it->second;
+            if (!b.count) {
+                if (it->first == H::target) {
+                    ++H::emptied;
+                    H::target = VK_NULL_HANDLE;
+                }
+                it = H::blocks.erase(it);
+                continue;
+            }
+            if (!b.first) b.first = xs_now;
+            if (b.used > b.last) b.grown = xs_now;
+            held += b.size;
+            used += b.used;
+            ++it;
+        }
+        // Only a block that is old enough and no longer filling up.
+        const auto empty_enough = [&](const H::Block& b, u64 part) {
+            return b.used * part <= b.size && b.first + 10000 <= xs_now;
+        };
+        u32 thin = 0;
+        {
+            std::scoped_lock guard{H::lock};
+            H::sparse.clear();
+            for (const auto& [memory, b] : H::blocks) {
+                if (empty_enough(b, 3)) H::sparse.push_back(memory);
+            }
+            thin = u32(H::sparse.size());
+        }
+        const auto leaves = [&](const H::Block& b) {
+            const u64 others = (held - b.size) - (used - b.used); // free room in the other blocks
+            return !b.stuck && empty_enough(b, 4) && b.count <= 48 && held - used >= 40_MB && others >= b.used + 4_MB;
+        };
+        if (H::target) {
+            auto& b = H::blocks[H::target];
+            // A texture that came back into the block it was to leave (no other block had room for its size) would go
+            // out and in for ever: after the third time, or 30 s, this block is left alone for a minute.
+            if (b.used + H::sent > b.last) ++b.back;
+            if (b.back >= 3 || H::since + 30000 <= xs_now) {
+                b.first = xs_now + 50000;
+                b.back = 0;
+                ++H::given_up;
+                H::target = VK_NULL_HANDLE;
+            } else if (!leaves(b)) {
+                H::target = VK_NULL_HANDLE;
+            }
+        }
+        H::sent = 0;
+        if (!H::target) {
+            u64 least = ~0ull;
+            for (const auto& [memory, b] : H::blocks) {
+                if (leaves(b) && b.grown + 2000 <= xs_now && b.used < least) {
+                    least = b.used;
+                    H::target = memory;
+                    H::since = xs_now;
+                }
+            }
+        }
+        if (H::target && H::since == xs_now) H::blocks[H::target].back = 0;
+        if (H::target && H::Mode() == 1 && xs_now >= pause_until) { // not while new textures stream in
+            // Few at a time: making one again costs about half a millisecond on the Xbox.
+            boost::container::static_vector<ImageId, 3> out;
+            u64 bytes = 0;
+            bool waits = false;
+            lru_cache.ForEachItemBelow(gc_tick + 1, [&](ImageId id) {
+                const Image& image = slot_images[id];
+                if (place(image) != H::target) return false;
+                // Making it again must not wait for the pager's file: only when its game memory is there, or when
+                // nobody has used it for five seconds.
+                if (!xs_range_in_ram525(image.info.guest_address, image.info.guest_size) &&
+                    image.lru_touched_tick >= gc_tick_at_second[(second - 5) % gc_tick_at_second.size()]) {
+                    waits = true;
+                    ++H::paged;
+                    return false;
+                }
+                out.push_back(id);
+                bytes += image.backing->image.size_bytes;
+                return out.size() == out.capacity() || bytes >= 1_MB;
+            });
+            for (const auto id : out) FreeImage(id);
+            H::moved += out.size();
+            H::moved_bytes += bytes;
+            H::sent = bytes;
+            if (out.empty() && waits) { // not now: another block first
+                H::blocks[H::target].first = xs_now + 20000;
+                H::target = VK_NULL_HANDLE;
+            }
+        }
+        ++H::looks;
+        H::look_us += u64(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+        if (xs_now >= H::report) {
+            H::report = xs_now + 5000;
+            // The allocator's own count over everything it holds: what is held but nobody's is a fact here, not an estimate.
+            VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+            vmaGetHeapBudgets(instance.GetAllocator(), budgets);
+            u64 all_held = 0, all_used = 0, all_blocks = 0;
+            for (const auto& heap : budgets) {
+                all_held += heap.statistics.blockBytes;
+                all_used += heap.statistics.allocationBytes;
+                all_blocks += heap.statistics.blockCount;
+            }
+            std::printf("XsHoles525 tick=%llu blocks=%zu heldMiB=%llu usedMiB=%llu thin=%u moved=%llu movedKiB=%llu emptied=%llu "
+                        "paged=%llu given_up=%llu given_back=%llu looks=%llu us=%llu allHeldMiB=%llu allUsedMiB=%llu allBlocks=%llu\n",
+                        (unsigned long long)xs_now, H::blocks.size(), (unsigned long long)(held >> 20), (unsigned long long)(used >> 20),
+                        thin, (unsigned long long)H::moved, (unsigned long long)(H::moved_bytes >> 10), (unsigned long long)H::emptied,
+                        (unsigned long long)H::paged, (unsigned long long)H::given_up, (unsigned long long)H::kept_place, (unsigned long long)H::looks,
+                        (unsigned long long)H::look_us, (unsigned long long)(all_held >> 20), (unsigned long long)(all_used >> 20),
+                        (unsigned long long)all_blocks);
+        }
     }
     if (total_used_memory < trigger_gc_memory) return;
     if (can_yield && xs_now<yield_until) { ++yield_count; return; }

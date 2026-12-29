@@ -1,7 +1,7 @@
+#include "shared506.h"
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "shared506.h"
 #include "bbport_toggles.h"
 #include "bbport_process_memory.h"
 #include <algorithm>
@@ -35,6 +35,11 @@ constexpr u64 RING_IDLE_FRAMES = 3000;
 constexpr u64 PREWARM_BLOCKS = 8;
 constexpr u64 LARGE_MIN_GRANULARITY = 64_KB;
 constexpr u64 BLOCK_SIZE = 16_MB;
+// XStation 2026-12-28: read-backs are small and rare; their first one kept 16 MiB for good.
+constexpr u64 READBACK_BLOCK_SIZE = 4_MB;
+constexpr u64 BlockSize(MemoryType type) {
+    return type == MemoryType::HostCached ? READBACK_BLOCK_SIZE : BLOCK_SIZE;
+}
 
 u64 RoundAllocationSize(u64 size) {
     const u64 step = std::max(std::bit_floor(size) / 4, LARGE_MIN_GRANULARITY);
@@ -75,7 +80,7 @@ StagingBufferRef StagingBufferPool::Request(u64 size, MemoryType type, u64 align
                                             bool deferred) {
     BbStats::Timer timer{BbStats::t_staging};
     Ring& ring = rings[u32(type)];
-    if (deferred || size > BLOCK_SIZE) {
+    if (deferred || size > BlockSize(type)) {
         return RequestLarge(size, type, deferred);
     }
     return RequestFromRing(ring, size, alignment, type);
@@ -115,10 +120,10 @@ StagingBufferRef StagingBufferPool::RequestFromRing(Ring& ring, u64 size, u64 al
         }
     }
     if (!best) {
-        TrimForAllocationPressure(BLOCK_SIZE);
+        TrimForAllocationPressure(BlockSize(type));
         best = &ring.blocks.emplace_back(Block{
             .buffer =
-                std::make_unique<VideoCore::StreamBuffer>(instance, scheduler, type, BLOCK_SIZE,"StagingBufferPool:Ring"),
+                std::make_unique<VideoCore::StreamBuffer>(instance, scheduler, type, BlockSize(type),"StagingBufferPool:Ring"),
             .last_used_frame = frame,
         });
         ring.current = ring.blocks.size() - 1;

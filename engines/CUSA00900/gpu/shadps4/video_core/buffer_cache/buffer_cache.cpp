@@ -99,6 +99,7 @@ extern "C" void xs_mesh_move(void* out,const void* in,size_t n){
 
 #include <vk_mem_alloc.h>
 
+extern "C" int xs_blank_chunk538(uintptr_t at, int wipe);
 namespace VideoCore {
 std::unique_ptr<Buffer> TryMesh477(const Vulkan::Instance&);
 bool XsShareArenaMemory(){
@@ -576,7 +577,9 @@ public:
         if(room>slab_bytes)return {};
         Slab* slab=nullptr;
         Slab* suffix=nullptr;
-        const bool tight=!pre && !rolling416 && spares.empty() && slabs.size()*slab_bytes>=400_MB;
+        // 2026-12-26 (memory audit): always, not only from 400 MiB on. A mesh below 16 KiB found room only in a block
+        // younger than 185 ms, so every later one opened a new 8 MiB block: 432 MiB held for 169 MiB of meshes.
+        const bool tight=!pre && !rolling416;
         unsigned reserved=0;
         for(auto it=slabs.rbegin();it!=slabs.rend();++it){
             if(pre){
@@ -963,14 +966,14 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
       memory{Core::Memory::Instance()}, texture_cache{texture_cache_},
       memory_tracker{std::make_unique<MemoryTracker>(tracker)},
       stream_buffer{instance, scheduler, MemoryType::Stream,
-                    EmulatorSettings.IsCompactMemoryEnabled() ? 32_MB : STREAM_BUFFER_SIZE},
+                    EmulatorSettings.IsCompactMemoryEnabled() ? 24_MB : STREAM_BUFFER_SIZE},
       gds_buffer{instance, 0, GDS_BUFFER_SIZE, MemoryType::Stream, "GDS Buffer"},
       null_buffer{instance, 0, 64_KB, MemoryType::DeviceLocal, "Null Buffer Binding"},
       memory_semaphore{instance} {
     const char* arena_mode = std::getenv("BB_BUFFER_ARENAS");
     sparse_buffers = instance.SupportsSparseBuffers() &&
                      !(arena_mode && std::string_view{arena_mode} == "dense");
-    if (!sparse_buffers && !completed.owner && instance.IsIntegrated() &&
+    if (!sparse_buffers && !completed.owner && (instance.IsIntegrated() || std::getenv("XS_MAPPED_TEST")) &&
         EmulatorSettings.IsCompactMemoryEnabled() && EmulatorSettingsImpl::Flag("BB_MAPPED_RESULTS",true)) {
         completed.owner=&scheduler;
         Ready481::completion.attach(&this->scheduler,[this]{
@@ -1331,6 +1334,120 @@ void BufferCache::CollectUnmappedArenas() {
             if (!idleWork.left) AuditReportReclaims("idle");
         }
     }
+    // XStation 2026-12-28 (0.1.4.538): screen buffers that the game wiped at a load and did not use again. The GPU wrote
+    // the zeros, so the buffer counted as the only copy and stayed for good (41 to 80 MiB). Zeros need no buffer: one
+    // that was idle for 10 s is read through its mapping, 256 KiB per frame, and what it holds goes to the game's memory
+    // as a read-back does: a chunk of zeros is only noted as blank (what the pager's file still had for it is out of
+    // date), and up to 64 pages with something in them are written. Then the buffer goes; its next use makes it again.
+    [&]() noexcept {
+        struct State {
+            Buffer* arena{};
+            VAddr at{};
+            u64 size{}, used{}, tick{}, offset{}, look_ms{}, count{}, bytes{}, returns{};
+            u32 pulled{}, written{};
+            std::vector<std::pair<VAddr, u64>> pages;    // not zero and not in the game's memory
+            std::unordered_map<const Buffer*, u64> kept; // real data: the last use when it was looked at
+            std::vector<std::array<u64, 3>> gone;        // address, size, time: seen again when the game uses it again
+            std::unordered_map<VAddr, u32> again;        // came back within a minute: how often
+        };
+        static State w;
+        static const bool on = [] { const char* v = std::getenv("BB_WIPED_RELEASE"); return !v || *v != '0'; }();
+        if (!on || bda_pagetable_buffer || !MapDense(&scheduler)) return;
+        static const u64 idle_ms = [] { // tests: a short time, so that buffers in use go and come back all the time
+            const char* v = std::getenv("XS_WIPED_IDLE_MS"); const u64 n = v ? std::strtoull(v, nullptr, 10) : 0; return n ? n : u64(10000);
+        }();
+        // One that came back soon is one the game uses now and then: it stays 6, 36 and at most 60 times as long, so that
+        // it is not made again every few seconds.
+        const auto wait = [&](const Buffer& b) {
+            u64 times = 1;
+            for (const auto& [at, n] : w.again) if (at >= b.cpu_addr && at < b.cpu_addr + b.SizeBytes()) times = std::max<u64>(times, n == 1 ? 6 : n == 2 ? 36 : 60);
+            return idle_ms * times;
+        };
+        using P = unsigned long long;
+        if (!w.arena) {
+            if (now < w.look_ms) return;
+            w.look_ms = now + 500;
+            std::erase_if(w.gone, [&](const auto& g) {
+                if (!address_space.Get(g[0] >> arena_page_bits)) return false;
+                if (now - g[2] < 6 * idle_ms && (w.again.size() < 256 || w.again.contains(g[0]))) ++w.again[g[0]];
+                if (++w.returns <= 200) std::printf("XsWiped538 back at=%llx KiB=%llu after_ms=%llu returns=%llu\n", P(g[0]), P(g[1] >> 10), P(now - g[2]), P(w.returns));
+                return true;
+            });
+            if (w.kept.size() > 512) w.kept.clear();
+            AUDIT_REFRESH_LIVE();
+            for (auto* p : audit_live_arenas) {
+                if (p->SizeBytes() < 1_MB || !p->cpu_addr || !p->is_coherent || p->mem_type != MemoryType::HostCached ||
+                    p->mapped_data.size() != p->SizeBytes() || address_space.Get(p->cpu_addr >> arena_page_bits) != p) continue;
+                if (p->arena_last_use_ms > now || now - p->arena_last_use_ms < idle_ms) continue;
+                if (const auto k = w.kept.find(p); k != w.kept.end() && k->second == p->arena_last_use_ms) continue;
+                if (!gpu_modified_ranges.Intersects(p->cpu_addr, p->SizeBytes())) continue; // the idle collector's
+                if (!w.again.empty() && now - p->arena_last_use_ms < wait(*p)) continue;
+                w.arena = p; w.at = p->cpu_addr; w.size = p->SizeBytes(); w.used = p->arena_last_use_ms;
+                w.tick = scheduler.CurrentTick(); w.offset = 0; w.pulled = w.written = 0; w.pages.clear();
+                break;
+            }
+            return;
+        }
+        auto& a = *w.arena;
+        if (address_space.Get(w.at >> arena_page_bits) != &a || a.cpu_addr != w.at || a.SizeBytes() != w.size || a.arena_last_use_ms != w.used) {
+            w.arena = nullptr; // used, grown or gone meanwhile
+            return;
+        }
+        if (!scheduler.IsFree(w.tick)) return; // everything recorded before it was picked has run on the GPU
+        static std::array<u8, 64_KB> game;
+        const u64 end = std::min<u64>(w.offset + 256_KB, w.size);
+        const char* real = nullptr; // why the buffer stays
+        const auto zero = [](const u8* p, u64 n) {
+            u64 any = 0, v;
+            while (n >= 64 && !any) {
+                for (u32 k = 0; k < 64; k += 8) { std::memcpy(&v, p + k, 8); any |= v; }
+                p += 64; n -= 64;
+            }
+            while (n--) any |= *p++;
+            return !any;
+        };
+        gpu_modified_ranges.ForEachInRange(w.at + w.offset, end - w.offset, [&](VAddr x, VAddr y) {
+            while (x < y && !real) {
+                const VAddr stop = std::min<VAddr>(y, Common::AlignDown(x, 64_KB) + 64_KB);
+                const u8* gpu = a.mapped_data.data() + (x - w.at);
+                const bool blank = zero(gpu, stop - x);
+                const int out = xs_blank_chunk538(x, blank && stop - x == 64_KB); // 1 blank, -1 in the pager's file, 0 in memory
+                if (!(blank && out > 0)) {
+                    if (out < 0 && ++w.pulled > 4) { real = "in the file"; break; }
+                    memory->CopySparseMemory(x, game.data(), stop - x);
+                    if (!std::memcmp(gpu, game.data(), stop - x)) {
+                    } else if (blank) {
+                        ++w.written; // the pager takes a chunk of zeros out by itself
+                        if (!memory->TryWriteBacking(std::bit_cast<u8*>(x), gpu, stop - x)) real = "not writable";
+                    } else for (u64 q = 0; q < stop - x && !real;) {
+                        const u64 n = std::min<u64>(stop - x - q, 4_KB - ((x + q) & (4_KB - 1)));
+                        if (std::memcmp(gpu + q, game.data() + q, n)) {
+                            if (w.pages.size() < 64) w.pages.emplace_back(x + q, n);
+                            else real = "real data";
+                        }
+                        q += n;
+                    }
+                }
+                x = stop;
+            }
+        });
+        w.offset = end;
+        if (!real && w.offset < w.size) return;
+        if (!real) for (const auto& [at, n] : w.pages)
+            if (!memory->TryWriteBacking(std::bit_cast<u8*>(at), a.mapped_data.data() + (at - w.at), n)) real = "not writable";
+        if (real) {
+            w.kept[&a] = w.used;
+            std::printf("XsWiped538 kept at=%llx KiB=%llu why=%s from_KiB=%llu pages=%zu\n", P(w.at), P(w.size >> 10), real, P(end >> 10), w.pages.size());
+        } else {
+            w.bytes += w.size;
+            std::printf("XsWiped538 released at=%llx KiB=%llu pages=%zu written=%u idle_ms=%llu count=%llu total_KiB=%llu\n", P(w.at), P(w.size >> 10), w.pages.size(), w.written, P(now - w.used), P(++w.count), P(w.bytes >> 10));
+            if (w.gone.size() == 64) w.gone.erase(w.gone.begin());
+            w.gone.push_back({w.at, w.size, now});
+            ReclaimDenseArena(a);
+        }
+        w.arena = nullptr;
+        w.look_ms = now;
+    }();
     static u32 submissions = 0;
     if (++submissions % 120 != 0) return;
     AUDIT_REFRESH_LIVE();

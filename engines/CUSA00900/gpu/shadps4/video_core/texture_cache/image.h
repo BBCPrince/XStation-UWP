@@ -10,7 +10,7 @@
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view.h"
 
-#include <deque>
+#include "few_stable.h"
 #include <optional>
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
@@ -193,7 +193,7 @@ public:
         u32 last_view = 0; ///< bbport: index of the view FindView returned last
         u32 num_samples;
     };
-    std::deque<BackingImage> backing_images;
+    FewStable<BackingImage> backing_images; ///< XStation 2026-12-28: was a std::deque (4 KiB for each picture)
     boost::container::static_vector<u64, 16> mip_hashes{};
     u64 lru_id{};
     u64 hash{};

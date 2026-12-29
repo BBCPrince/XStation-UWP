@@ -446,6 +446,25 @@ static int mapped(Segment *segments, uint64_t count, uint64_t address, uint64_t 
             address - segments[i].address <= segments[i].size - bytes) return 1;
     return 0;
 }
+/* XStation 0.1.4.541: a frame's render command heaps 256 KiB -> 1 MiB each (the heap they come from +2 MiB), 216 -> 864
+ * commands a frame, and no write through a command the full heap did not give (it goes out with the next frame).
+ * Only where the game's own bytes are the known ones (FNV-1a of them; the game's code is not in this file). */
+static uint64_t crash_fix_sum(const unsigned char *p, uint32_t n) { uint64_t h=0xcbf29ce484222325ull; while (n--) h=(h^*p++)*0x100000001b3ull; return h; }
+static void crash_fixes(Segment *segments, uint64_t ns) {
+    static const struct { uint32_t at, bytes; uint64_t known; const char *fix; } fixes[]={
+        {0x1d96b26,4,0x48a69d885b252e4dull,"\x60\x03\x00\x00"},
+        {0x2195c0a,4,0x4d17de7f9dc28751ull,"\x00\x00\x10\x00"},
+        {0x2195c47,4,0x4d17de7f9dc28751ull,"\x00\x00\x10\x00"},
+        {0x2199310,54,0x20620395b5dc2bull,"\x31\xd2\x4c\x01\xe2\x74\x37\x4c\x89\x6a\x08\x49\x8b\x87\xb0\x00\x00\x00\x48\x89\x02\x49\x63\x87\x80\x03\x00\x00\x49\x8b\xbc\xc7\x60\x03\x00\x00\x48\x8d\x35\xf5\x45\x00\x00\x31\xc9\x44\x8d\x41\xff\xe8\xba\xb7\x01\x00"},
+        {0x4736dc8,4,0x4c4be57f9d152cd2ull,"\x00\x00\x60\x11"},
+    };
+    unsigned done=0, all=sizeof(fixes)/sizeof(*fixes);
+    for (unsigned i=0;i<all;++i) {
+        if (!mapped(segments,ns,fixes[i].at,fixes[i].bytes) || crash_fix_sum(image+fixes[i].at,fixes[i].bytes)!=fixes[i].known) continue;
+        memcpy(image+fixes[i].at,fixes[i].fix,fixes[i].bytes); ++done;
+    }
+    printf("Crash fixes 541: %u of %u\n",done,all);
+}
 /* BBPATCH2 (patches.py): the patches' image base, then byte writes at image offsets, applied
  * after relocation. A write may replace a whole base-relative pointer slot (60/90 FPS++ swap
  * function pointers): the patch holds the address at the patches' base, rebased here. */
@@ -749,7 +768,8 @@ int main(int argc, char **argv) {
     }
     /* The Hunter's Dream backend reads the game's code before the patches change it. */
     bbnet_set_image(image, size);
-    if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
+    if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr); crash_fixes(segments, ns);
+    free(relocs); relocs = NULL; /* XStation 2026-12-28: 7 MiB, not read again */
     { extern void bb_ports_guest_install(unsigned char *image, uint64_t size); bb_ports_guest_install(image, size); } /* ports 2026-12-08 */
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));

@@ -78,7 +78,7 @@ static void xs_warm_one(XsWake h){
         pager_restore(chunk,e);pager_give();
         __atomic_fetch_add(&xs_swept,1,__ATOMIC_RELAXED);return;
     }
-    if(e->state!=PG_EVICTED || xs_map_disabled || !xs_publishable(e)){pager_give();return;}
+    if(e->state!=PG_EVICTED || pager_is_fill(e->slot) || xs_map_disabled || !xs_publishable(e)){pager_give();return;} /* a blank chunk needs no reading ahead */
     const uint32_t slot=e->slot;
     const uint64_t wanted=slot<pager_sums_capacity?pager_sums[slot]:0;
     const int cached404=enabled404 && xs404_get(&tier404,slot,chunk,wanted,xs_warm_buffer,1);

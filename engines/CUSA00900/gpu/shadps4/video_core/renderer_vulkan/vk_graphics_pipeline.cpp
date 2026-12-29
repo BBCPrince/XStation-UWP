@@ -17,6 +17,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "patch_sprites_store.h"
 
 namespace Vulkan {
 
@@ -115,7 +116,18 @@ GraphicsPipeline::GraphicsPipeline(
         !infos[u32(Shader::SwStage::Geometry)] &&
         !infos[u32(Shader::SwStage::TessellationControl)] &&
         !infos[u32(Shader::SwStage::TessellationEval)];
-    const auto topology = geometry_expansion
+    // 2026-12-26: patches without tessellation: the points go in as they are, a geometry shader made of the domain
+    // shader builds the sprites (patch_sprites.h).
+    const bool patch_expansion = !instance.IsTessellationSupported() &&
+        instance.IsGeometryStageSupported() && !infos[u32(Shader::SwStage::Geometry)] &&
+        infos[u32(Shader::SwStage::TessellationControl)] &&
+        infos[u32(Shader::SwStage::TessellationEval)] && key.patch_control_points >= 1 &&
+        key.patch_control_points <= 4;
+    static constexpr std::array patch_topology = {
+        vk::PrimitiveTopology::ePointList, vk::PrimitiveTopology::eLineList,
+        vk::PrimitiveTopology::eTriangleList, vk::PrimitiveTopology::eLineListWithAdjacency};
+    const auto topology = patch_expansion ? patch_topology[key.patch_control_points - 1]
+                          : geometry_expansion
                               ? (is_rect_list ? vk::PrimitiveTopology::eTriangleList
                                               : vk::PrimitiveTopology::eLineListWithAdjacency)
                               : LiverpoolToVK::PrimitiveType(key.prim_type);
@@ -124,7 +136,7 @@ GraphicsPipeline::GraphicsPipeline(
         .primitiveRestartEnable = key.primitive_restart_enable,
     };
 
-    ASSERT_MSG(instance.IsTessellationSupported() || geometry_expansion ||
+    ASSERT_MSG(instance.IsTessellationSupported() || geometry_expansion || patch_expansion ||
                    (!is_rect_list && !is_quad_list &&
                     !infos[u32(Shader::SwStage::TessellationControl)] &&
                     !infos[u32(Shader::SwStage::TessellationEval)]),
@@ -244,6 +256,17 @@ GraphicsPipeline::GraphicsPipeline(
             .module = modules[stage],
             .pName = "main",
         });
+    } else if (patch_expansion) {
+        if (sdata.geometry.empty()) {
+            sdata.geometry = PatchSprites::Geometry(
+                reinterpret_cast<std::uint64_t>(static_cast<VkShaderModule>(modules[u32(Shader::SwStage::TessellationControl)])),
+                reinterpret_cast<std::uint64_t>(static_cast<VkShaderModule>(modules[u32(Shader::SwStage::TessellationEval)])));
+        }
+        ASSERT_MSG(!sdata.geometry.empty(), "Patch draw without a geometry shader");
+        auxiliary_modules.push_back(CompileSPV(sdata.geometry, device));
+        shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eGeometry, .module = auxiliary_modules.back(), .pName = "main",
+        });
     } else if (geometry_expansion) {
         if (!preloading || sdata.geometry.empty()) {
             const auto& fragment = runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs;
@@ -262,7 +285,9 @@ GraphicsPipeline::GraphicsPipeline(
         });
     }
     stage = u32(Shader::SwStage::TessellationControl);
-    if (infos[stage]) {
+    if (patch_expansion) {
+        // its fixed factors are in the geometry shader
+    } else if (infos[stage]) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationControl,
             .module = modules[stage],
@@ -282,7 +307,9 @@ GraphicsPipeline::GraphicsPipeline(
         });
     }
     stage = u32(Shader::SwStage::TessellationEval);
-    if (infos[stage]) {
+    if (patch_expansion) {
+        // it is the geometry shader
+    } else if (infos[stage]) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eTessellationEvaluation,
             .module = modules[stage],
@@ -498,7 +525,7 @@ GraphicsPipeline::GraphicsPipeline(
         .pStages = shader_stages.data(),
         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
         .pInputAssemblyState = &input_assembly,
-        .pTessellationState = &tessellation_state,
+        .pTessellationState = patch_expansion ? nullptr : &tessellation_state,
         .pViewportState = &viewport_info,
         .pRasterizationState = &raster_chain.get(),
         .pMultisampleState = &sdata.multisampling,
@@ -612,7 +639,14 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
         if (!stage) {
             continue;
         }
-        const auto stage_bit = LogicalStageToStageBit[u32(stage->sw_stage)];
+        auto stage_bit = LogicalStageToStageBit[u32(stage->sw_stage)];
+        if (!instance.IsTessellationSupported()) { // 2026-12-26: see patch_sprites.h
+            if (stage->sw_stage == Shader::SwStage::TessellationEval) {
+                stage_bit = vk::ShaderStageFlagBits::eGeometry;
+            } else if (stage->sw_stage == Shader::SwStage::TessellationControl) {
+                stage_bit = vk::ShaderStageFlagBits::eVertex; // not run; its resources keep their numbers
+            }
+        }
         for (const auto& buffer : stage->buffers) {
             if (compact && !buffer.is_written && binding < 64) {
                 view.readMask |= uint64_t{1} << binding;

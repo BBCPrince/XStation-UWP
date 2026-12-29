@@ -144,7 +144,7 @@ private:
         u32 size;    ///< bytes to the next packet (0: wrap to the ring start)
         u32 payload; ///< bytes written by the producer
     };
-    static constexpr u64 Capacity = 16ull << 20;
+    static constexpr u64 Capacity = 8ull << 20; ///< XStation 2026-12-28: was 16 MiB
 
     static constexpr u32 Align(u32 size) {
         return (size + 63) & ~63u;

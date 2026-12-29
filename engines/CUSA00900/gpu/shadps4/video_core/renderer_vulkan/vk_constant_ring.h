@@ -19,7 +19,7 @@ namespace Vulkan {
 
 class ConstantRing {
 public:
-    static constexpr u64 Capacity = 32ull << 20;
+    static constexpr u64 Capacity = 24ull << 20; ///< XStation 2026-12-28: was 32 MiB
 
     ConstantRing(const Instance& instance, Scheduler& scheduler_)
         : scheduler{scheduler_},

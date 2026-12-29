@@ -98,8 +98,9 @@ unsigned xs506_mesh(uint64_t room,unsigned parked,unsigned live,unsigned legacy)
     if(room<288 || live>=112 || parked>14)return 0;
     // Small cache of reusable slabs, shed ahead of the 256 MiB emergency.
     // Cap large background refills while prediction or compressed banks are busy.
-    unsigned limit=room<320?2:room<352?4:room<400?6:
-        xs506_reserve()>=400?8:room<512?10:12;
+    // XStation 2026-12-28: 6 ready blocks at most (were up to 12); in 35 minutes of play more than 6 were taken
+    // within a second only 24 times.
+    unsigned limit=room<320?2:room<352?4:6;
     if(READ506(shared506.held[XS506_LZ])>=128*1024 && limit>8)limit=8;
     if(limit>112-live)limit=112-live;
     if(legacy<parked)legacy=parked;
@@ -126,3 +127,4 @@ unsigned xs506_warm(uint64_t room){
 #undef READ506
 #undef PUT506
 #endif
+

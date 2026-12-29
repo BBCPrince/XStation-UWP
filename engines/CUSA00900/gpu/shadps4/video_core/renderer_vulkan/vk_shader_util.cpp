@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "patch_sprites_store.h"
 
 namespace Vulkan {
 
@@ -39,7 +40,11 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
     auto [module_result, module] = device.createShaderModule(shader_info);
     ASSERT_MSG(module_result == vk::Result::eSuccess, "Failed to compile SPIR-V shader: {}",
                vk::to_string(module_result));
+    PatchSprites::Keep(reinterpret_cast<std::uint64_t>(static_cast<VkShaderModule>(module)), code);
     return module;
 }
 
 } // namespace Vulkan
+
+#define PATCH_SPRITES_STORE
+#include "patch_sprites_store.inc"

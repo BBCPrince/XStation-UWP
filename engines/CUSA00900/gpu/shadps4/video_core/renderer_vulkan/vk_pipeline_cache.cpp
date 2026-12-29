@@ -1,3 +1,5 @@
+#include <unordered_map>
+#include "patch_sprites_store.h"
 #include "bb_port_fixes.h" // ports 2026-12-08
 #include <cstdio>
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
@@ -422,6 +424,31 @@ bool PipelineCache::PrepareGraphicsPipeline(PipelineSelection& worker_sel) {
     return RefreshGraphicsKey(worker_sel) && !worker_sel.worker->failed;
 }
 
+static std::unordered_map<const GraphicsPipeline*, std::chrono::steady_clock::time_point> young_effects;
+static bool TooYoung(const GraphicsPipeline* pipeline) {
+    if (young_effects.empty()) return false;
+    const auto it = young_effects.find(pipeline);
+    if (it == young_effects.end()) return false;
+    if (std::chrono::steady_clock::now() < it->second) return true;
+    young_effects.erase(it);
+    return false;
+}
+// Only while the world is on screen (over 3000 draws in the last quarter second; menus and loading screens stay under
+// 2300): with effects held back in the menus the PC test got stuck on a black screen in 4 of 5 starts.
+static bool world_drawn = false;
+static void CountDraw() {
+    static u32 calls = 0, in_window = 0;
+    static auto window = std::chrono::steady_clock::now();
+    ++in_window;
+    if (++calls % 32) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (const auto span = now - window; span >= std::chrono::milliseconds(250)) {
+        world_drawn = span < std::chrono::milliseconds(400) && in_window > 3000;
+        window = now;
+        in_window = 0;
+    }
+}
+
 const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& prepared) {
     if (prepared.state.load(std::memory_order_acquire) != PreparedDraw::Ready ||
         prepared.reg_checksum != liverpool->gfx_reg_checksum) {
@@ -457,9 +484,11 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
                                                            const PreparedDraw* prepared) {
+    CountDraw();
     used_prepared = nullptr;
     if (prepared) {
         if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
+            if (TooYoung(pipeline)) return nullptr;
             used_prepared = prepared;
             return pipeline;
         }
@@ -491,6 +520,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         if (us >= 4000) std::fprintf(stderr,"XsBuild446 live=%016llx us=%lld\n",(unsigned long long)pipeline_hash,(long long)us);
         RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
+        if (world_drawn && !instance.IsTessellationSupported() && sel.infos[u32(Shader::SwStage::TessellationEval)]) {
+            young_effects[it->second.get()] = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+            std::printf("XsYoung528 new effect %016llx built in %lld us, shown in 1 s\n", (unsigned long long)pipeline_hash, (long long)us);
+        }
 
         if (EmulatorSettings.IsShaderCollect()) {
             for (auto stage = 0; stage < MaxShaderStages; ++stage) {
@@ -502,6 +535,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         }
         sel.fetch_shader.reset();
     }
+    if (TooYoung(it->second.get())) return nullptr;
     return it->second.get();
 }
 
@@ -824,13 +858,25 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
         }
         break;
     case AmdGpu::ShaderStageEnable::VgtStages::LsHs:
-        if (!instance.IsTessellationSupported()) {
+        if (!instance.IsTessellationSupported() &&
+            (!instance.IsGeometryStageSupported() || !PatchSprites::Enabled() ||
+             regs.tess_config.type != AmdGpu::TessellationType::Quad)) {
             return false;
         }
         if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
             return false;
         }
         if (!bind_stage(HwStage::Vertex, SwStage::TessellationEval)) {
+            return false;
+        }
+        // 2026-12-26: without tessellation the domain shader is drawn as a geometry shader
+        if (!instance.IsTessellationSupported() &&
+            !PatchSprites::Usable(
+                reinterpret_cast<std::uint64_t>(static_cast<VkShaderModule>(sel.modules[u32(SwStage::TessellationControl)])),
+                reinterpret_cast<std::uint64_t>(static_cast<VkShaderModule>(sel.modules[u32(SwStage::TessellationEval)])),
+                regs.ls_hs_config.hs_input_control_points,
+                sel.infos[u32(SwStage::TessellationControl)]->pgm_hash,
+                sel.infos[u32(SwStage::TessellationEval)]->pgm_hash)) {
             return false;
         }
         if (!bind_stage(HwStage::Local, SwStage::Vertex)) {

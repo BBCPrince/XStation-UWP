@@ -20,6 +20,7 @@ void assert_fail_impl() {
     }
     std::fflush(stdout);
     std::fputs("STOP: GPU library assertion failed (see GPU log above)\n", stderr);
+    std::fflush(stderr); // XStation 2026-12-27
     std::_Exit(23);
 }
 

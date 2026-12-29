@@ -22,7 +22,11 @@ struct Entry {
     std::uint32_t source, tid;
 };
 constexpr std::size_t Size = 1 << 20;
-std::array<Entry, Size> ring;
+// 2026-12-26: 40 MiB only when BB_WRITE_LOG asks for the log (it was part of the DLL).
+std::array<Entry, Size>& Ring() {
+    static auto* const ring = new std::array<Entry, Size>{};
+    return *ring;
+}
 std::atomic<std::uint64_t> head{0};
 // Writes that contained the suspicious qword (see Note), with the exact address.
 std::array<Entry, 256> hits;
@@ -64,7 +68,7 @@ void Record(std::uint64_t address, const void* data, std::uint64_t size, Source 
     static thread_local const std::uint32_t tid = static_cast<std::uint32_t>(gettid());
     Entry e{address, size, 0, __rdtsc(), source, tid};
     std::memcpy(&e.first, data, size < 8 ? size : 8);
-    Push(ring, head, e);
+    Push(Ring(), head, e);
     // Only small writes are scanned: scanning downloads of megabytes delays them enough to hide
     // the race this log is for.
     if (size > 64) {
@@ -131,7 +135,7 @@ extern "C" void bbgpu_dump_guest_writes(void* ucontext) {
         const std::uint64_t n = head.load();
         int shown = 0;
         for (std::uint64_t i = n; i-- > (n > Size ? n - Size : 0) && shown < 200;) {
-            const Entry& e = ring[i % Size];
+            const Entry& e = Ring()[i % Size];
             if (e.address + e.size > block - 0x30 && e.address < block + 0x60) {
                 print(e, "in block");
                 ++shown;
@@ -139,7 +143,7 @@ extern "C" void bbgpu_dump_guest_writes(void* ucontext) {
         }
         shown = 0;
         for (std::uint64_t i = n; i-- > (n > Size ? n - Size : 0) && shown < 40;) {
-            const Entry& e = ring[i % Size];
+            const Entry& e = Ring()[i % Size];
             if ((e.first & 0xffffffffull) == 0x53 || (e.first >> 32) == 0x53) {
                 print(e, "value 0x53");
                 ++shown;
@@ -150,7 +154,7 @@ extern "C" void bbgpu_dump_guest_writes(void* ucontext) {
     const std::uint64_t n = head.load();
     int shown = 0;
     for (std::uint64_t i = n; i-- > (n > Size ? n - Size : 0) && shown < 64;) {
-        const Entry& e = ring[i % Size];
+        const Entry& e = Ring()[i % Size];
         bool near = false;
         for (const auto r : regs) {
             near |= r + 0x1000 > e.address && r < e.address + e.size + 0x1000;

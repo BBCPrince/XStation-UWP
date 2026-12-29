@@ -68,7 +68,9 @@ public:
 
 private:
     std::vector<L1Page*> first_level_map{};
-    Common::ObjectPool<L1Page> page_alloc;
+    // 2026-12-26: 8 first-level pages at a time (704 KiB) instead of 1,024 (88 MiB, enough for 1,024 GiB of
+    // game addresses; the game uses about 6): the rest was claimed and never touched.
+    Common::ObjectPool<L1Page> page_alloc{8};
 };
 
 } // namespace VideoCore
