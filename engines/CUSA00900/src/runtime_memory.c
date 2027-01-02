@@ -817,6 +817,8 @@ static int bb_commit_retry_ex(void *address, SIZE_T size, DWORD protect, int may
     }
 }
 static int bb_commit_retry(void *address, SIZE_T size, DWORD protect) { return bb_commit_retry_ex(address,size,protect,0); }
+static int xs547_busy(uintptr_t address);
+static void xs547_done(uintptr_t address);
 static LONG CALLBACK host_commit_fault(EXCEPTION_POINTERS *exception) {
     const EXCEPTION_RECORD *record=exception->ExceptionRecord;
     if (!touch_commit || !backing_base || record->ExceptionCode!=EXCEPTION_ACCESS_VIOLATION || record->NumberParameters<2)
@@ -854,9 +856,12 @@ static LONG CALLBACK host_commit_fault(EXCEPTION_POINTERS *exception) {
     size_t private_index=region_index(address);
     if(private_cpu && private_index<region_count && regions[private_index].start<=address && regions[private_index].mapped==2) {
         const uintptr_t page=address&~(uintptr_t)(private_touch_page-1);
+        if(xs547_busy(page)){read_unlock();return EXCEPTION_CONTINUE_EXECUTION;}
         handled=bb_commit_retry_ex((void*)page,private_touch_page,regions[private_index].initial_protect,1);
         if(handled==2){read_unlock();return EXCEPTION_CONTINUE_EXECUTION;}
+        if(!handled && xs547_busy(page)){read_unlock();return EXCEPTION_CONTINUE_EXECUTION;}
         if(!handled)win_fail("private CPU first-touch commit",page,private_touch_page);
+        xs547_done(page);
         read_unlock();return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (physical!=UINT64_MAX) {
@@ -1226,6 +1231,30 @@ static void pager_read_settings(void) {
 #define PAGER_CLIMB_MB 200
 #define PAGER_SCAN_PER_LOOP 2048
 #define PAGER_SCAN_BACKOFF_MS 5000
+/* Co-op 2026-12-27: free memory (MiB) the pager works towards while a team loads, 0 = its usual rules. Back at the title the old
+ * area stayed in memory (4,360 MiB against 1,600 at a fresh start) and the next join ran out. Until that much is free the pager
+ * works as if only 200 MiB were left (urgent, paced): a chunk still has to go untouched for 3 s before it leaves. */
+static volatile long xs_team_room;
+static int xs_whole; /* 0.1.4.547: pager.txt whole= */
+void runtime_memory_team_room(long mib); /* below, with the thread it starts */
+/* ms the game's own threads wait before a chunk comes back, while a team loads and little room is left: what they bring back must
+ * not outrun what leaves (PC: 5,073 of 5,120 MiB in the seconds after a join). 0 in play. */
+static volatile int xs_team_brake;
+static volatile LONG64 xs_team_braked;
+uint64_t runtime_memory_team_braked(void) { return (uint64_t)xs_team_braked; }
+/* Chunks that came back as a view (ready327.h), oldest first; pager_lock. The oldest entry is dropped when it is full. */
+#define XS_RING 16384u
+static struct { uintptr_t chunk; uint32_t ms; } xs_ring[XS_RING];
+static unsigned xs_ring_head, xs_ring_tail;
+static void xs_ring_push(uintptr_t chunk) {
+    if (xs_ring_head-xs_ring_tail>=XS_RING) ++xs_ring_tail;
+    xs_ring[xs_ring_head%XS_RING].chunk=chunk;
+    xs_ring[xs_ring_head++%XS_RING].ms=(uint32_t)GetTickCount64();
+}
+static uint64_t xs_team_usage(uint64_t usage, uint64_t limit) {
+    const uint64_t room=(uint64_t)xs_team_room<<20, seem=limit-(UINT64_C(200)<<20);
+    return room && usage && limit>(UINT64_C(4096)<<20) && usage+room>limit && usage<seem ? seem : usage;
+}
 static volatile int pager_urgent; /* pager_thread: near the limit, the cooldown does not hold */
 /* Thrash (2026-10-31): at 3720 MiB with a 5 s dwell, a large area (working set above 3720) paged
  * 2 GB out and 900 MiB back in one session, 500-1000 page-ins per 2 s in the slowest stretches
@@ -1306,6 +1335,39 @@ static void pager_restore(uintptr_t chunk, PagerEntry *e) {
         p=q;
     }
     e->state=0;
+}
+/* 0.1.4.547: see host_commit_fault. 1: the chunk of this address is on its way out or out: let the access fault again (pager_fault brings it back) */
+static int xs547_first=1; /* pager.txt first=0: the old way, and only counted */
+static volatile LONG64 xs547_waited, xs547_undone, xs547_caught, xs547_lost;
+static int xs547_busy(uintptr_t address) {
+    if (!xs547_first || !pager_active || pager_holding) return 0;
+    PagerEntry *e=pager_entry(address&~(uintptr_t)(PRIVATE_CHUNK-1),0);
+    if (!e || !__atomic_load_n(&e->state,__ATOMIC_ACQUIRE)) return 0;
+    _InterlockedIncrement64(&xs547_waited);
+    return 1;
+}
+/* after the commit (making room may have marked this very chunk): the chunk stays */
+static void xs547_done(uintptr_t address) {
+    if (!xs547_first || !pager_active || pager_holding) return;
+    const uintptr_t chunk=address&~(uintptr_t)(PRIVATE_CHUNK-1);
+    PagerEntry *e=pager_entry(chunk,0);
+    if (!e || !__atomic_load_n(&e->state,__ATOMIC_ACQUIRE)) return;
+    pager_take();
+    if (e->state==PG_SWEPT || e->state==PG_EVICTING) { pager_restore(chunk,e); _InterlockedIncrement64(&xs547_undone); }
+    pager_give();
+}
+/* both locks held, right before the chunk leaves: 1 when a page noted as never used is in use now. nonzero: it holds data */
+static int xs547_used(uintptr_t chunk, const PagerEntry *e, int *nonzero) {
+    int used=0;
+    for (int p=0;p<16;++p) {
+        MEMORY_BASIC_INFORMATION m;
+        const uintptr_t at=chunk+(uintptr_t)p*4096;
+        if (e->prot[p] || !VirtualQuery((void*)at,&m,sizeof(m)) || m.State!=MEM_COMMIT) continue;
+        used=1;
+        if (m.Protect==PAGE_READWRITE || m.Protect==PAGE_READONLY)
+            for (const uint64_t *q=(const uint64_t*)at,*end=q+512;q<end;++q) if (*q) { *nonzero=1; break; }
+    }
+    return used;
 }
 /* Buffered: an unbuffered read locks its destination for the transfer, and near the app's limit
  * that failed (ERROR_WORKING_SET_QUOTA, 1453: the game stopped, 2026-10-31). A read that fails
@@ -1421,6 +1483,13 @@ static int pager_cache_take(uintptr_t chunk, uint32_t slot, unsigned char *buf) 
 #include "demand313.h"
 static __thread int pager_filling;
 static unsigned char *pager_fill_buffer;
+#define XS_HOLD_HERE
+#include "hold.h"
+static void xs547_say(void) {
+    fprintf(stderr,"XsFirst547 on=%d waited=%lld undone=%lld caught=%lld lost=%lld play_holds=%llu play_over4=%llu play_worst_us=%llu unread=%llu unheld=%llu\n",xs547_first,(long long)xs547_waited,(long long)xs547_undone,(long long)xs547_caught,(long long)xs547_lost,(unsigned long long)xs_hold_play,(unsigned long long)xs_hold_play_4ms,(unsigned long long)xs_hold_play_worst_us,(unsigned long long)xs_hold_unread,(unsigned long long)xs_hold_unheld);
+    fflush(stderr);
+}
+static uint64_t xs_settled, xs_unsettled;
 #include "ready327.h"
 #include "lead475.h"
 /* 1 when the chunk is back (here or by another page-in), 0 when the commit failed at the memory
@@ -1472,8 +1541,22 @@ static int pager_page_in_private(uintptr_t chunk, PagerEntry *e, ULONGLONG began
             }
             filled=1;
         }
-        if(xs_publishable(e) && xs_place(chunk,fill,prepared!=NULL)){
+        int watched=0; /* co-op: pages the GPU side watches for writes (read-only) */
+        for(int p=0;p<16;++p) watched|=(e->prot[p] ? e->prot[p] : e->init)==1;
+        if(xs_publishable(e) && xs_place(chunk,fill,prepared!=NULL,watched ? PAGE_READWRITE|PAGE_GUARD : PAGE_READWRITE)){
             ready_view=1;
+            /* The view comes up guarded: a thread that touches it before its protections hold waits for pager_lock (pager_fault).
+             * Opened writable first, a texture's write went by the GPU side unseen (2026-12-27: blue arches, a dark floor). */
+            for(int p=0;watched && p<16;++p) {
+                DWORD old;
+                const int closed=(e->prot[p] ? e->prot[p] : e->init)==1;
+                if(!VirtualProtect((void*)(chunk+(uintptr_t)p*4096),4096,closed ? PAGE_READONLY : PAGE_READWRITE,&old))
+                    win_fail("pager: protecting a ready view",chunk+(uintptr_t)p*4096,4096);
+                if(closed && !(old&PAGE_GUARD) && memcmp((void*)(chunk+(uintptr_t)p*4096),fill+(size_t)p*4096,4096)) {
+                    static unsigned missed;
+                    if(++missed<=16) { fprintf(stderr,"Pager: a watched page at %p was written before its protection held (%u)\n",(void*)(chunk+(uintptr_t)p*4096),missed); fflush(stderr); }
+                }
+            }
             break;
         }
         /* Never let the speculative reader open a partially filled page. */
@@ -1520,6 +1603,19 @@ static int pager_page_in_private(uintptr_t chunk, PagerEntry *e, ULONGLONG began
     /* Page by page (2026-11-16): each page is opened right before its 4 KiB copy, so a page shows zeros
      * to another thread for about a microsecond, not until the copy of the whole chunk gets there.
      * Read-only pages (GPU write watches) are opened read-write for their copy, then closed. */
+    if(!ready_view && xs_whole && !no_guard && xs_hold_sure()) {
+        /* 0.1.4.547: nobody can look while the piece is open and not filled yet (nothing may print or lock before xs_let_go) */
+        DWORD old, failed=0;
+        ++xs_map_mixed;
+        if (!VirtualProtect((void*)chunk,PRIVATE_CHUNK,PAGE_READWRITE,&old)) failed=GetLastError()|1;
+        else {
+            memcpy((void*)chunk,fill,PRIVATE_CHUNK);
+            for (int p=0;p<16;++p)
+                if ((e->prot[p] ? e->prot[p] : e->init)==1 && !VirtualProtect((void*)(chunk+(uintptr_t)p*4096),4096,PAGE_READONLY,&old)) failed=GetLastError()|1;
+        }
+        xs_let_go();
+        if (failed) { SetLastError(failed); win_fail("pager: filling a chunk that came back",chunk,PRIVATE_CHUNK); }
+    } else
     if(!ready_view){
     ++xs_map_mixed;
     pager_filling=1;
@@ -1549,6 +1645,7 @@ static int pager_page_in_private(uintptr_t chunk, PagerEntry *e, ULONGLONG began
     }
     if (!pager_is_fill(e->slot)) pager_free_slot(e->slot); /* not the first look: it may have become blank while the lock was let go */
     e->view=(uint8_t)ready_view;
+    if (ready_view) xs_ring_push(chunk);
     __atomic_store_n(&e->state,0,__ATOMIC_RELEASE);
     if (blank) { /* no read, nothing to learn: not counted with the page-ins */
         e->used_at=pager_now_s();
@@ -1828,6 +1925,7 @@ static volatile LONG64 pager_guard_waits;
 #define PAGER_HOST_PIN_MAX 2048
 static uintptr_t pager_host_lo, pager_host_hi;
 static LONG64 pager_host_pins;
+static volatile LONG64 xs_late_faults;
 static LONG CALLBACK pager_fault(EXCEPTION_POINTERS *exception) {
     const EXCEPTION_RECORD *record=exception->ExceptionRecord;
     /* A chunk coming back is guarded until its protections hold (pager_page_in): the touch waits
@@ -1844,7 +1942,18 @@ static LONG CALLBACK pager_fault(EXCEPTION_POINTERS *exception) {
     if (record->ExceptionCode!=EXCEPTION_ACCESS_VIOLATION || record->NumberParameters<2) return EXCEPTION_CONTINUE_SEARCH;
     const uintptr_t chunk=(uintptr_t)record->ExceptionInformation[1]&~(uintptr_t)(PRIVATE_CHUNK-1);
     PagerEntry *e=pager_entry(chunk,0);
-    if (!e || !__atomic_load_n(&e->state,__ATOMIC_ACQUIRE)) return EXCEPTION_CONTINUE_SEARCH;
+    if (!e) return EXCEPTION_CONTINUE_SEARCH;
+    if (!__atomic_load_n(&e->state,__ATOMIC_ACQUIRE)) {
+        /* 0.1.4.547: it came back between the fault and here: the page allows this access now, so once more */
+        MEMORY_BASIC_INFORMATION now;
+        const ULONG_PTR op=record->ExceptionInformation[0];
+        if (xs_whole && op<2 && VirtualQuery((void*)record->ExceptionInformation[1],&now,sizeof(now)) && now.State==MEM_COMMIT &&
+            (now.Protect==PAGE_READWRITE || (op==0 && now.Protect==PAGE_READONLY))) {
+            _InterlockedExchangeAdd64(&xs_late_faults,1);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     if (pager_holding) return EXCEPTION_CONTINUE_SEARCH; /* the pager's own access faulted: a report, not a hang */
     /* b: the chunk's state, and 1<<8 for a write; code: the instruction that touched it */
     runtime_trace_event(TR_FAULT,record->ExceptionInformation[1],(uint64_t)e->state|((uint64_t)record->ExceptionInformation[0]<<8),
@@ -1860,7 +1969,13 @@ static LONG CALLBACK pager_fault(EXCEPTION_POINTERS *exception) {
             fflush(stderr);
         }
         e->pinned=PG_PIN_FOREVER;
+    } else if (xs_team_brake && e->state==PG_EVICTED &&
+               ((uintptr_t)exception->ContextRecord->Rip<pager_host_lo || (uintptr_t)exception->ContextRecord->Rip>=pager_host_hi)) {
+        _InterlockedExchangeAdd64(&xs_team_braked,1);
+        Sleep((DWORD)xs_team_brake);
     }
+    if (xs_team_room && e->state==PG_EVICTED) /* co-op load: rather a moment later than page by page (xs_view_keeper) */
+        for (int n=0; n<20 && xs_live_views>=XS_VIEW_MAX-128; ++n) Sleep(1);
     pager_take();
     /* Host code read or wrote a paged chunk directly, not through a bring-back (2026-11-02 Xbox
      * crash 5: the GPU hung right after the command processor, Liverpool::ProcessCompute reading
@@ -2021,6 +2136,7 @@ static void xs404_report(uint64_t now) {
         (unsigned long long)now,resident462,xs404_budget,(unsigned long long)skipped462,
         (unsigned long long)pressure462);
     if(pager_lzonly439)fprintf(stderr,"XsLzOnly439 tick=%llu kept_in_memory=%llu\n",(unsigned long long)now,(unsigned long long)lz_kept439);
+    xs547_say();
     pager_take();
     uint64_t hit=tier404.hits,miss=tier404.misses,bad=tier404.bad,warm=tier404.warm;
     uint64_t put=tier404.accepted,bytes=tier404.bytes,trims=tier404.trims;
@@ -2098,7 +2214,7 @@ static void pager_evict(uintptr_t chunk, unsigned char *copy, int background) {
      * Below the reserve leave all fallback and emergency behavior intact. */
     const int retain_old=background && pager_lzonly439 && enabled404 && !pager_urgent &&
        ((long)xs404_budget>=pager_lzroom440 || protect444(lane404,xs404_budget,floor444,pager_lzroom440));
-    if(blank<0 && (retain_old || prefer_resident462(background,pager_lzonly439,enabled404,
+    if(blank<0 && !xs_team_room && (retain_old || prefer_resident462(background,pager_lzonly439,enabled404,
                                         resident462,xs404_budget,pager_spare437))){
         prepacked444=xs404_pack(&scratch404,copy);
         keep439=!xs404_valid(prepacked444);
@@ -2111,7 +2227,7 @@ static void pager_evict(uintptr_t chunk, unsigned char *copy, int background) {
     const int written=blank>=0 ? 1 : keep439 ? 0 : pager_slot_io(slot,copy,1); /* a writer meanwhile faults and stops the eviction */
     int packed404=0, tried444=0;
     unsigned char *bank404=NULL;
-    if(written && background && enabled404 && (long)xs404_budget>=XS437(544) &&
+    if(written && !xs_team_room && background && enabled404 && (long)xs404_budget>=XS437(544) &&
        slot<XS404_SLOTS && sum) {
         const uint64_t start=pager_qpc();
         ++tier404.tries;
@@ -2134,6 +2250,13 @@ static void pager_evict(uintptr_t chunk, unsigned char *copy, int background) {
     if (written && e->state==PG_EVICTING && i<region_count && regions[i].start==chunk && regions[i].mapped==2) {
         int same=1;
         for (int p=0;p<16 && same;++p) if (e->prot[p]) same=!memcmp(copy+p*4096,(void*)(chunk+(uintptr_t)p*4096),4096);
+        if (same) {
+            int data=0;
+            if (xs547_used(chunk,e,&data)) {
+                if (xs547_first) { same=0; _InterlockedIncrement64(&xs547_caught); } else if (data) _InterlockedIncrement64(&xs547_lost);
+                if (data) fprintf(stderr,"XsFirst547 chunk %p: a page used after the first look holds data (%s)\n",(void*)chunk,xs547_first ? "kept" : "LOST");
+            }
+        }
         if (same) {
             const BOOL released=e->view
                 ? UnmapViewOfFile2(GetCurrentProcess(),(void*)chunk,MEM_PRESERVE_PLACEHOLDER)
@@ -2177,6 +2300,134 @@ static void pager_evict(uintptr_t chunk, unsigned char *copy, int background) {
     pager_give();
     read_unlock();
     if(bank404)VirtualFree(bank404,0,MEM_RELEASE);
+}
+/* Co-op 2026-12-27: a chunk that comes back page by page shows zeros for a moment and can lose a write (guest crashes at a second
+ * join: a vertex buffer's format read as nonsense, 26,000 chunks page by page); a view comes back whole, but the Xbox itself runs out
+ * at about 14,600 views (0.1.4.535: the console froze). So while a team loads every chunk comes back as a view, and this thread turns
+ * the oldest ones into ordinary private memory again: closed first, and only if nothing touched them for a moment. */
+/* 1 closed, 0 not a view any more, -1 busy (region lock shared, pager_lock held) */
+static int xs_close_view(uintptr_t chunk) {
+    const size_t i=region_index(chunk);
+    PagerEntry *e=pager_entry(chunk,0);
+    if (!e || !e->view || i>=region_count || regions[i].start!=chunk || regions[i].mapped!=2) return 0;
+    if (e->state || e->pinned) return -1;
+    uint8_t prot[16]={0};
+    for (uintptr_t at=chunk; at<chunk+PRIVATE_CHUNK;) {
+        MEMORY_BASIC_INFORMATION m;
+        if (!VirtualQuery((void*)at,&m,sizeof(m)) || m.State!=MEM_COMMIT) return -1;
+        uintptr_t next=(uintptr_t)m.BaseAddress+m.RegionSize;
+        if (next>chunk+PRIVATE_CHUNK) next=chunk+PRIVATE_CHUNK;
+        const uint8_t code=m.Protect==PAGE_READONLY ? 1 : m.Protect==PAGE_READWRITE ? 2 : 0;
+        if (!code || next<=at) return -1;
+        for (uintptr_t q=at;q<next;q+=4096) prot[(q-chunk)>>12]=code;
+        at=next;
+    }
+    AcquireSRWLockExclusive(&xs_hint_gate);
+    memcpy(e->prot,prot,16);
+    e->init=regions[i].initial_protect==PAGE_READONLY ? 1 : 2;
+    DWORD old;
+    const BOOL closed=VirtualProtect((void*)chunk,PRIVATE_CHUNK,PAGE_NOACCESS,&old);
+    if (closed) __atomic_store_n(&e->state,PG_SWEPT,__ATOMIC_RELEASE);
+    ReleaseSRWLockExclusive(&xs_hint_gate);
+    return closed ? 1 : -1;
+}
+/* 0.1.4.547: up to XS_SETTLE closed views become ordinary memory again under one hold. Returns how many; *again gets those touched meanwhile. */
+#define XS_SETTLE 8
+static unsigned xs_settle_group(const uintptr_t *chunks, unsigned n, unsigned char *copy, uintptr_t *again, unsigned *again_n) {
+    PagerEntry *ready[XS_SETTLE]; uint32_t used[XS_SETTLE]; unsigned index[XS_SETTLE], count=0, done=0;
+    DWORD old, failed=0;
+    read_lock();
+    pager_take();
+    for (unsigned k=0;k<n && k<XS_SETTLE;++k) {
+        const uintptr_t chunk=chunks[k];
+        const size_t i=region_index(chunk);
+        PagerEntry *e=pager_entry(chunk,0);
+        if (!e || !e->view || i>=region_count || regions[i].start!=chunk || regions[i].mapped!=2) continue;
+        if (e->state!=PG_SWEPT || e->pinned) { if (e->state==PG_SWEPT) pager_restore(chunk,e); again[(*again_n)++]=chunk; continue; }
+        const uint32_t was=e->used_at;
+        if (!VirtualProtect((void*)chunk,PRIVATE_CHUNK,PAGE_READONLY,&old)) { pager_restore(chunk,e); e->used_at=was; again[(*again_n)++]=chunk; continue; }
+        __atomic_store_n(&e->state,PG_EVICTING,__ATOMIC_RELEASE);
+        unsigned char *kept=copy+(size_t)count*PRIVATE_CHUNK;
+        memcpy(kept,(void*)chunk,PRIVATE_CHUNK);
+        if (!UnmapViewOfFile2(GetCurrentProcess(),(void*)chunk,MEM_PRESERVE_PLACEHOLDER)) { pager_restore(chunk,e); e->used_at=was; again[(*again_n)++]=chunk; continue; }
+        e->view=0;
+        xs_release_view();
+        xs_forget_private(chunk,chunk+PRIVATE_CHUNK);
+        __atomic_add_fetch(&bb_upload_release_epoch,1,__ATOMIC_RELEASE);
+        int private_now=0;
+        for (int attempt=0;;++attempt) {
+            if (VirtualAlloc2(NULL,(void*)chunk,PRIVATE_CHUNK,MEM_RESERVE|MEM_COMMIT|MEM_REPLACE_PLACEHOLDER,PAGE_NOACCESS,NULL,0)==(void*)chunk) { private_now=1; break; }
+            if (xs_place(chunk,kept,0,PAGE_READWRITE|PAGE_GUARD)) { e->view=1; break; } /* no private memory just now: a view again */
+            if (attempt>=2000) win_fail("pager: settling a view",chunk,PRIVATE_CHUNK);
+            Sleep(1);
+        }
+        if (!private_now) { pager_restore(chunk,e); e->used_at=was; again[(*again_n)++]=chunk; continue; }
+        ready[count]=e; used[count]=was; index[count++]=k;
+    }
+    if (count) {
+        int held=0; /* the recorder may hold a thread for a moment: then once more */
+        held=xs_hold_sure();
+        for (unsigned c=0;c<count;++c) {
+            const uintptr_t chunk=chunks[index[c]];
+            if (!VirtualProtect((void*)chunk,PRIVATE_CHUNK,PAGE_READWRITE,&old)) { failed=GetLastError()|1; break; }
+            memcpy((void*)chunk,copy+(size_t)c*PRIVATE_CHUNK,PRIVATE_CHUNK);
+            for (int p=0;p<16;++p) if (ready[c]->prot[p]==1 && !VirtualProtect((void*)(chunk+(uintptr_t)p*4096),4096,PAGE_READONLY,&old)) failed=GetLastError()|1;
+        }
+        if (held) xs_let_go();
+        if (failed) { SetLastError(failed); win_fail("pager: filling a settled chunk",chunks[index[0]],PRIVATE_CHUNK); }
+        for (unsigned c=0;c<count;++c) { pager_restore(chunks[index[c]],ready[c]); ready[c]->used_at=used[c]; ++done; }
+    }
+    pager_give();
+    read_unlock();
+    return done;
+}
+static DWORD WINAPI xs_view_keeper(void *unused) {
+    (void)unused;
+    static unsigned char copy[XS_SETTLE*PRIVATE_CHUNK] __attribute__((aligned(4096)));
+    enum { BATCH=96 };
+    uintptr_t closed[BATCH];
+    uint64_t said=0;
+    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
+    for (;;) {
+        const int team=xs_team_room>=1000;
+        const LONG cap=XS_VIEW_MAX, low=team ? cap/2 : cap/4*3, live=xs_live_views; /* in play: a view goes back only when many are out */
+        if (!pager_active || !(team || xs_whole) || live<=low) { Sleep(team ? 10 : 50); continue; }
+        const uint32_t young=live>=cap-cap/6 ? 30u : team ? 250u : 2000u; /* ms a view is left alone first */
+        unsigned want=(unsigned)(live-low), n=0;
+        if (want>BATCH) want=BATCH;
+        for (unsigned looked=0; n<want && looked<4*BATCH; ++looked) {
+            read_lock();
+            pager_take();
+            if (xs_ring_tail==xs_ring_head || (uint32_t)GetTickCount64()-xs_ring[xs_ring_tail%XS_RING].ms<young) { pager_give(); read_unlock(); break; }
+            const uintptr_t chunk=xs_ring[xs_ring_tail++%XS_RING].chunk;
+            const int r=xs_close_view(chunk);
+            if (r>0) closed[n++]=chunk; else if (r<0) xs_ring_push(chunk);
+            pager_give();
+            read_unlock();
+        }
+        Sleep(n ? 8 : 2);
+        const unsigned group=team ? XS_SETTLE : 2;
+        for (unsigned k=0;k<n;k+=group) {
+            uintptr_t again[XS_SETTLE]; unsigned again_n=0;
+            xs_settled+=xs_settle_group(closed+k,n-k<group ? n-k : group,copy,again,&again_n);
+            if (again_n) { xs_unsettled+=again_n; pager_take(); for (unsigned a=0;a<again_n;++a) xs_ring_push(again[a]); pager_give(); }
+            if (!team) Sleep(2);
+        }
+        if (xs_settled-said>=2048) {
+            said=xs_settled;
+            fprintf(stderr,"XsSettle settled=%llu touched=%llu live=%ld cap=%ld page_by_page=%u\n",(unsigned long long)xs_settled,
+                    (unsigned long long)xs_unsettled,xs_live_views,(long)XS_VIEW_MAX,xs_map_mixed);
+        }
+    }
+    return 0;
+}
+static void xs_keeper_start(void) {
+    static volatile LONG started;
+    if (!InterlockedExchange(&started,1)) { HANDLE h=CreateThread(NULL,0,xs_view_keeper,NULL,0,NULL); if (h) CloseHandle(h); }
+}
+void runtime_memory_team_room(long mib) {
+    xs_team_room=mib;
+    if (mib) xs_keeper_start();
 }
 /* The one byte a whole chunk repeats, or -1. */
 static int pager_blank_value(const void *data) {
@@ -2295,6 +2546,8 @@ static unsigned char *room_copies[ROOM_COPIES];
 static volatile LONG room_copies_busy;
 static uintptr_t room_hand;
 static volatile LONG64 pager_room_made, pager_room_calls, pager_room_warm;
+/* Co-op 2026-12-27 (runtime_memory_keep_room): no allocation failed there, so no "commit failed" line and its own pass limit. */
+static __thread int xs_room_passes; /* 0: the usual three */
 static uint64_t pager_make_room(uint64_t want) {
     if (!pager_active || pager_holding || !room_copies[0] || !pager_open_store()) return 0;
     int copy_slot=-1;
@@ -2303,7 +2556,7 @@ static uint64_t pager_make_room(uint64_t want) {
     if (copy_slot<0) return 0;
     unsigned char *room_copy=room_copies[copy_slot];
     uint64_t made=0, warm=0;
-    for (int pass=0; pass<3 && made<want; ++pass) {
+    for (int pass=0; pass<(xs_room_passes ? xs_room_passes : 3) && made<want; ++pass) {
         size_t examined=0;
         while (made<want && examined<region_count) {
             uintptr_t picked[32]; unsigned n=0;
@@ -2336,6 +2589,7 @@ static uint64_t pager_make_room(uint64_t want) {
     }
     InterlockedAnd(&room_copies_busy,~(1L<<copy_slot));
     _InterlockedExchangeAdd64(&pager_room_made,(LONG64)made);
+    if (xs_room_passes) return made;
     const LONG64 warm_all=_InterlockedExchangeAdd64(&pager_room_warm,(LONG64)warm)+(LONG64)warm;
     runtime_trace_event(TR_MAKE_ROOM,want,made|warm<<32,__builtin_return_address(0));
     const LONG64 calls=_InterlockedIncrement64(&pager_room_calls);
@@ -2374,6 +2628,21 @@ static BOOL commit_with_room(void *address, SIZE_T size, DWORD protect, const ch
 static uint64_t pager_app_usage(void) {
     APP_MEMORY_INFORMATION app={0};
     return GetProcessInformation(GetCurrentProcess(),ProcessAppMemoryInfo,&app,sizeof(app)) ? app.TotalCommitUsage : 0;
+}
+/* Co-op 2026-12-27: joining a team loads twice in a row behind the team's loading screen, and the app came within 13 MiB of
+ * the limit there (Xbox, closed by the memory guard). While that screen is up the co-op code keeps `room` bytes free: cold
+ * chunks first; the ones used in the last 30 s only when less than `tight` is left. One slice a call. Returns the bytes that left. */
+uint64_t runtime_memory_keep_room(uint64_t room, uint64_t tight, uint64_t *usage_out) {
+    const uint64_t usage=pager_app_usage();
+    if (usage_out) *usage_out=usage;
+    xs_team_brake=!room || !usage || !pager_limit || usage+(UINT64_C(300)<<20)<=pager_limit ? 0 :
+                  usage+(UINT64_C(180)<<20)<=pager_limit ? 1 : 4;
+    if (!usage || !pager_limit || usage+room<=pager_limit) return 0;
+    const uint64_t over=(usage+room-pager_limit)>>16;
+    xs_room_passes=usage+tight>pager_limit ? 3 : 2;
+    const uint64_t made=pager_make_room(over<512 ? over+1 : 512);
+    xs_room_passes=0;
+    return made<<16;
 }
 // Keep the pressure and emergency paths intact. Below the high watermark,
 // avoid a burst of writes competing with the foreground restoring >=4 MiB.
@@ -2418,6 +2687,9 @@ static DWORD WINAPI pager_thread(void *unused) {
         uint64_t usage=pager_app_usage();
         xs404_balance(usage);
         xs506_sample(usage,tier404.count,(unsigned)now);
+        const uint64_t team_real=usage;
+        usage=xs_team_usage(usage,pager_limit);
+        const int team_boost=usage!=team_real;
         static ULONGLONG xs_last;
         static LONG64 xs_prev=-1;
         if (!pager_hot_loaded && runtime_file_user_dir()[0]) {
@@ -2446,9 +2718,9 @@ static DWORD WINAPI pager_thread(void *unused) {
             if (GlobalMemoryStatusEx(&ms))
                 fprintf(stderr,"Pager memory t=%llu: commit left %llu of %llu MiB, physical free %llu of %llu MiB, app %llu MiB\n",
                         (unsigned long long)(now/1000),(unsigned long long)(ms.ullAvailPageFile>>20),(unsigned long long)(ms.ullTotalPageFile>>20),
-                        (unsigned long long)(ms.ullAvailPhys>>20),(unsigned long long)(ms.ullTotalPhys>>20),(unsigned long long)(usage>>20));
+                        (unsigned long long)(ms.ullAvailPhys>>20),(unsigned long long)(ms.ullTotalPhys>>20),(unsigned long long)(team_real>>20));
             fprintf(stderr,"Pager trace t=%llu: app %llu MiB, file %lld, out %lld, back %lld, aborted %lld, swept %lld, touched %lld, let go %lld, views %lld, failed %lld, queue %zu, fiber stacks pinned %lld (%lld KiB), came back different %lld, guard waits %lld, read retries %lld, host pins %lld, fill diffs %lld, cache filled %lld hits %lld bad %lld, page-in %lld us (disk read %lld us) over %lld\n",
-                    (unsigned long long)(now/1000),(unsigned long long)(usage>>20),(long long)pager_in_file,(long long)pager_evicted,
+                    (unsigned long long)(now/1000),(unsigned long long)(team_real>>20),(long long)pager_in_file,(long long)pager_evicted,
                     (long long)pager_page_ins,(long long)pager_aborted,(long long)pager_swept,(long long)pager_touched,
                     (long long)pager_released,(long long)pager_views,(long long)pager_failed,(head+QUEUE-tail)%QUEUE,
                     (long long)pager_stacks,(long long)(pager_stack_bytes>>10),(long long)pager_corrupt,(long long)pager_guard_waits,
@@ -2534,7 +2806,7 @@ static DWORD WINAPI pager_thread(void *unused) {
         const LONG64 in2=ins[(history_at+99)%100]-ins[history_n>20 ? (history_at+79)%100 : 0];
         const XsBudget398 plan398=xs_budget398(usage,pager_limit,pager_low,usage-lowest,
             in2>0?(uint64_t)in2:0,in10>0?(uint64_t)in10:0,out10>0?(uint64_t)out10:0);
-        __atomic_store_n(&leadRoom475,xs404_room(usage,pager_limit),__ATOMIC_RELEASE);
+        __atomic_store_n(&leadRoom475,xs404_room(team_real,pager_limit),__ATOMIC_RELEASE);
         const int govern398=xs_adaptive398 && !plan398.emergency;
         __atomic_store_n(&xs_keep_near398,govern398 && plan398.protect,__ATOMIC_RELAXED);
         __atomic_store_n(&xs_may_warm398,govern398 && plan398.room>=704 && !urgent,__ATOMIC_RELEASE);
@@ -2589,6 +2861,10 @@ static DWORD WINAPI pager_thread(void *unused) {
             out_cap=plan398.cap;
         }
         if(xs_release398)out_cap=PAGER_OUT_PER_LOOP;
+        if(team_boost){
+            const uint64_t over=(team_real+((uint64_t)xs_team_room<<20)-pager_limit)>>16;
+            if(out_cap>over)out_cap=(unsigned)over;
+        }
         const ULONGLONG dwell=xs_release398 ? 0 : govern398 ? plan398.dwell : urgent ? 3000 : rush ? (pager_old ? PAGER_DWELL_MS : PAGER_TUNED_FAST_DWELL_MS) :
                               slow ? 2*pager_calm_dwell_ms : pager_calm_dwell_ms;
         for (unsigned n=0; tail!=head && now-queue[tail].at>=dwell && n<out_cap; ++n) {
@@ -2611,7 +2887,7 @@ static DWORD WINAPI pager_thread(void *unused) {
             return 0;
         }
         /* 2. above the high mark: sweep a few more chunks while fewer are queued than needed */
-        usage=pager_app_usage();
+        usage=xs_team_usage(pager_app_usage(),pager_limit);
         const uint64_t queued=(head+QUEUE-tail)%QUEUE;
         const int xs_control398=govern398 && usage && usage<pager_limit &&
             pager_limit-usage>=((uint64_t)(576-pager_spare437)<<20);
@@ -2691,6 +2967,11 @@ static DWORD WINAPI pager_thread(void *unused) {
 static void pager_start(void) {
     pager_read_settings();
     enabled404=pager_setting("compact=",1)!=0;
+    xs_whole=pager_setting("whole=",1)!=0;
+    xs547_first=pager_setting("first=",1)!=0;
+    { const long views=pager_setting("views=",0); if (views>=64 && views<XS_VIEW_NORMAL) xs_view_cap=views; }
+    printf("XsWhole547 on=%d can_hold=%d views=%ld\n",xs_whole,xs_hold_ready(),(long)xs_view_cap);
+    if (xs_whole) xs_keeper_start();
     { /* RAM cuts of 0.1.4.538, to switch one off without a new build: pager.txt cuts= the sum of 1 blank memory stays out,
        * 2 wiped screen buffers go, 4 effects take only their own vertices */
       const long cuts=pager_setting("cuts=",7);
@@ -3312,6 +3593,23 @@ uintptr_t runtime_memory_resolve(const char *name) {
  * [LOW_MIN, USER_MIN): PS4 code packs pointers into 40-bit fields. */
 #define LOW_MIN UINT64_C(0x0800000000)
 static uintptr_t low_next=LOW_MIN;
+/* Co-op (2026-12-27): the guest's protection of the run of mappings holding an address, and the table's generation. */
+int runtime_memory_protection(uintptr_t address, uintptr_t *start, uintptr_t *end, uint32_t *prot) {
+    read_lock();
+    size_t i=vma_index(address);
+    if (i==vma_count || vmas[i].start>address || vmas[i].kind==KIND_RESERVED) { read_unlock(); return 0; }
+    size_t first=i, last=i;
+    while (first && vmas[first-1].end==vmas[first].start && vmas[first-1].kind!=KIND_RESERVED && vmas[first-1].prot==vmas[i].prot) --first;
+    while (last+1<vma_count && vmas[last+1].start==vmas[last].end && vmas[last+1].kind!=KIND_RESERVED && vmas[last+1].prot==vmas[i].prot) ++last;
+    const uintptr_t run_start=vmas[first].start, run_end=vmas[last].end;
+    const uint32_t run_prot=(uint32_t)vmas[i].prot;
+    read_unlock();
+    if (start) *start=run_start;
+    if (end) *end=run_end;
+    if (prot) *prot=run_prot;
+    return 1;
+}
+const uint64_t *runtime_memory_generation(void) { return &table_generation; }
 void *runtime_low_map(size_t size, int prot) {
     size=align_up(size,PAGE);
     write_lock();

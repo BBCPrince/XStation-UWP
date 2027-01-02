@@ -8,7 +8,9 @@ XStation provides a console dashboard, game details and settings, USB discovery,
 
 **[Download the latest XStation release for Xbox](https://github.com/BBCPrince/XStation-UWP/releases/latest)**
 
-**New in 0.1.4.542** - Fixed two Bloodborne crashes, restored missing visual effects and reduced memory use.
+**New in 0.1.4.558** - Bloodborne online co-op with friends, based on [Yharnam Together: Bloodborne Seamless Co-op](https://github.com/Amanises-Yharnam-Together/BBSC-Yharnam-Together), Bloodborne crash fixes, and an option to hide the memory and FPS text.
+
+**Bloodborne co-op** starts when you choose **Play Online** on the title screen of the game. Add a friend and invite them. It uses the 60 FPS mode, and **Play Offline** does not connect to anything. You can remove or block any player. See the [credits and licenses](engines/CUSA00900/coop/licenses/COOP-CREDITS.txt).
 
 **P.T.** uses the US demo CUSA01127 v1.00. Allow 3 GiB for import. No game update is required.
 

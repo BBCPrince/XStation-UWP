@@ -655,6 +655,42 @@ __declspec(dllexport) int __cdecl bb_uwp_run_game(const char *local,const char *
         !setting("BB_ONLINE","0") || !setting("BB_PIPELINE_CACHE_NAMESPACE","uwp-mesa-startup-v1") || !cache_namespace_test(local) || !setting("BB_VK_VALIDATION","0") ||
         !setting("BB_DUMP_SHADERS","0") || !setting("BB_TRACE_MUTEX","0") || !setting("VK_LOADER_DEBUG","error,warn")) return 5;
     {
+        /* Co-op (2026-12-27): off unless coop.txt in the app's folder has a line on=1. Its other lines are NAME=value for
+         * the mod's settings only. Values are never logged (one is a password). */
+        char coop_path[32768], line[1024]; int on=0;
+        snprintf(coop_path,sizeof(coop_path),"%s\\coop.txt",local);
+        for (int pass=0;pass<2;++pass) {
+            FILE *f=fopen(coop_path,"r"); if (!f) break;
+            while (fgets(line,sizeof(line),f)) {
+                line[strcspn(line,"\r\n")]=0;
+                char *v=strchr(line,'='); if (!v) continue;
+                *v++=0;
+                if (!pass) { if (!strcmp(line,"on")) on=*v=='1'; continue; }
+                if (!strncmp(line,"BB_SHADNET_",11) || !strncmp(line,"SHADPS4_BLOODBORNE_",19) || !strncmp(line,"BB_COOP_",8) || !strcmp(line,"BB_GPU_LOG")) {
+                    if (!setting(line,v)) { fclose(f); return 5; }
+                }
+                /* tests only: pad=1 lets coop-pad.txt next to coop.txt hold buttons (runtime_pad.c, BB_PAD_FILE), so the menus
+                 * can be passed with nobody at the console */
+                if (!strcmp(line,"pad") && *v=='1') {
+                    char pad_path[32768]; snprintf(pad_path,sizeof(pad_path),"%s\\coop-pad.txt",local);
+                    if (!setting("BB_PAD_FILE",pad_path)) { fclose(f); return 5; }
+                }
+            }
+            fclose(f);
+            if (!on) break;
+        }
+        if (on && (!setting("BB_ONLINE","1") || !setting("SHADPS4_BLOODBORNE_SEAMLESS_COOP","1"))) return 5;
+        if (!on) setting("SHADPS4_BLOODBORNE_SEAMLESS_COOP","0");
+        if (on && !getenv("BB_COOP_EVENTS")) {
+            /* the co-op event files, made from the player's own game: a folder next to coop.txt, never in the package */
+            snprintf(coop_path,sizeof(coop_path),"%s\\coop-events\\common.emevd.dcx",local);
+            FILE *f=fopen(coop_path,"rb");
+            if (f) { fclose(f); coop_path[strlen(coop_path)-strlen("\\common.emevd.dcx")]=0; if (!setting("BB_COOP_EVENTS",coop_path)) return 5; }
+            printf("Co-op: event files %s\n",f ? "found" : "missing (coop-events)");
+        }
+        printf("Co-op: %s\n",on ? "on" : "off");
+    }
+    {
         /* bbport (Xbox, 2026-10-27): frame-limit.txt selects a paced 30 FPS mode at launch. */
         char limit_path[32768], mode[16] = {0};
         snprintf(limit_path,sizeof(limit_path),"%s\\frame-limit.txt",local);

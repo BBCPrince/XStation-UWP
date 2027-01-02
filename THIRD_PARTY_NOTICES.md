@@ -85,6 +85,14 @@ any game publisher.
 
 The Bloodborne runtime uses [zlib-ng](https://github.com/zlib-ng/zlib-ng/tree/2.3.3). See the [license](engines/CUSA00900/licenses/zlib-ng.md).
 
+## Online co-op: Yharnam Together / Bloodborne Seamless Co-op (GPL-2.0-or-later)
+
+The online co-op of Bloodborne is a changed version of [Yharnam Together: Bloodborne Seamless Co-op (BBSC) v1.5.0](https://github.com/Amanises-Yharnam-Together/BBSC-Yharnam-Together/tree/0bb87c1b80ca2dfc01d75931cc3cb55873c057e2) by Yharnam Together (Kaniel), [AMANISES (CLS_AMG)](https://github.com/CLSAMG22/BBSC) and [Supermedo](https://github.com/Supermedo/bloodborne_pc). The mod is forked from [shadPS4](https://github.com/shadps4-emu/shadPS4), [shadp2p](https://github.com/Wozzardman/shadp2p) and [shadnet-p2p](https://github.com/Wozzardman/shadnet-p2p) by Wozzardman, and [Bloodborne PC](https://github.com/deadinside28/bloodborne_pc) by deadinside28, with work by Supermedo and [0xCydral](https://github.com/0xCydral/bloodborne_pc).
+
+XStation's changes were made between 2026-12-27 and 2027-01-02. They are in [engines/CUSA00900/coop](engines/CUSA00900/coop), with the full [credits](engines/CUSA00900/coop/licenses/COOP-CREDITS.txt). This is not an official version of the mod.
+
+The co-op part also uses Protocol Buffers, Abseil, OpenSSL, MiniUPnPc, cpp-httplib, wepoll, JSON for Modern C++ and the Noto Serif font. Their licenses are in [engines/CUSA00900/coop/licenses](engines/CUSA00900/coop/licenses) and in the `licenses` folder of the package.
+
 ## LZ4
 
 The Bloodborne runtime uses [LZ4](https://github.com/lz4/lz4) for memory compression.

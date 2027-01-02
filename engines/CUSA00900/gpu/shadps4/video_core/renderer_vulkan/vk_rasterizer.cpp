@@ -748,6 +748,24 @@ bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
     return false;
 }
 
+// XStation 0.1.4.547 (player crash: a buffer of 40 MB at an address without memory ended the game in GetDenseArena): such a
+// buffer is read as empty. Kept in functions of their own: the ones that call them keep their trained profile.
+static void XsNoMemory547(VAddr base, u64 bytes, u64 shader) {
+    static std::atomic<u32> said{0};
+    if (said.fetch_add(1) < 16) LOG_ERROR(Render, "A buffer at {:#x} of {} bytes has no memory (shader {:#x}): read as empty", base, bytes, shader);
+}
+static inline u64 XsUsable547(Core::MemoryManager* memory, VAddr base, u64 bytes, u64 shader, u64& usable) {
+    usable = bytes ? memory->ClampRangeSize(base, bytes) : 0;
+    if (bytes && !usable) [[unlikely]] XsNoMemory547(base, bytes, shader);
+    return usable;
+}
+static inline std::pair<const VideoCore::Buffer*, u64> XsVertex547(VideoCore::BufferCache& cache, VAddr base, u64 size) {
+    if (!size) [[unlikely]] { XsNoMemory547(base, 0, 0); return {cache.GetNullBuffer(), 0}; }
+    const auto [buffer, offset] = cache.ObtainBuffer(base, size, false);
+    return {buffer, offset};
+}
+static inline u64 XsOffset547(bool none, u64 offset) { return none ? 0 : offset; }
+
 void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
                            boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out) {
     const PreparedStage* prepared_stage = nullptr;
@@ -2564,7 +2582,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         const u64 size = memory->ClampRangeSize(range.base_address, range.GetSize());
         VideoCore::MeshUploads::input='v';
         std::tie(range.buffer, range.offset) =
-            buffer_cache.ObtainBuffer(range.base_address, size, false);
+            XsVertex547(buffer_cache, range.base_address, size);
         VideoCore::MeshUploads::input='-';
         // Without bounded vertex binds, Vulkan exposes the remainder of the arena.
         // Track it conservatively so later uploads cannot race an earlier draw.
@@ -2592,8 +2610,8 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
             ASSERT(host_buffer_info != ranges_merged.cend());
             VideoCore::BindingMoves::VertexSlot(host_buffers.size(),host_buffer_info-ranges_merged.begin());
             host_buffers.emplace_back(host_buffer_info->buffer->Handle());
-            host_offsets.push_back(host_buffer_info->offset + buffer.base_address -
-                                   host_buffer_info->base_address);
+            host_offsets.push_back(XsOffset547(host_buffer_info->buffer == buffer_cache.GetNullBuffer(),
+                                               host_buffer_info->offset + buffer.base_address - host_buffer_info->base_address));
         } else {
             VideoCore::BindingMoves::VertexSlot(host_buffers.size(),~u32{0});
             host_buffers.emplace_back(buffer_cache.GetNullBuffer()->Handle()); // XStation 2026-12-27: was VK_NULL_HANDLE, a crash in the Xbox driver
@@ -2976,13 +2994,14 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                      reinterpret_cast<const void*>(vsharp.base_address),
                                      memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize()));
             }
-            if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
+            u64 usable547 = 0;
+            if (vsharp.base_address == 0 || XsUsable547(memory, vsharp.base_address, vsharp.GetSize(), stage.pgm_hash, usable547) == 0) {
                 // Guest null loads/stores are compiled to constants/no-ops. Vulkan still
                 // requires a valid binding on drivers without robustness2 nullDescriptor.
                 const auto* empty = buffer_cache.GetNullBuffer();
                 buffer_infos.emplace_back(empty->Handle(), 0, empty->SizeBytes());
             } else {
-                const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+                const u64 size = usable547;
                 if (size != vsharp.GetSize()) {
                     LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}",
                               vsharp.GetSize(), size, stage.pgm_hash);

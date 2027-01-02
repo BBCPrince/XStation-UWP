@@ -5,6 +5,7 @@
  *   - the whole package is installed (PlayGo reports every chunk local).
  * Every entry here is an explicit contract; unknown functions still stop. */
 #define _GNU_SOURCE
+#include "bbcoop.h"
 #include "runtime.h"
 #include "gpu/bbgpu.h"
 #include <stdio.h>
@@ -356,8 +357,11 @@ static ABI int32_t trophy_unlock(int32_t ctx,int32_t handle,int32_t id,int32_t *
     }
     printf("Runtime: trophy %d unlocked\n",id);
     if (platinum) *platinum=-1;
+    bbcoop_trophy_unlocked(id); /* co-op: the party gets it too */
     return 0;
 }
+/* Co-op: a trophy another party member unlocked. */
+int32_t runtime_trophy_unlock_from_party(int32_t id) { printf("Runtime: trophy %d unlocked (party)\n",id); return 0; }
 static ABI int32_t trophy_game_info(int32_t ctx,int32_t handle,void *details,void *data) {
     (void)ctx; (void)handle;
     if (details) { uint64_t size; memcpy(&size,details,8); memset((char *)details+8,0,size>8 && size<4096 ? size-8 : 0); }

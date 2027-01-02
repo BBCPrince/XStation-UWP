@@ -4,6 +4,7 @@
  * Guest descriptors are small integers in our own table; stdio 0-2 pass through.
  * Paths containing ".." components are rejected rather than normalized. */
 #define _GNU_SOURCE
+#include "bbcoop.h"
 #include "runtime.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -159,6 +160,19 @@ static int translate(const char *guest,char *out,size_t size) {
             if ((size_t)snprintf(candidate,sizeof(candidate),"%s%s",lite_root,out+lite_skip)<sizeof(candidate) &&
                 !host_stat(candidate,&file))
                 snprintf(out,size,"%s",candidate);
+        }
+    }
+    /* XStation 2026-12-27: with co-op on, the mod's edited event files (BB_COOP_EVENTS, a folder) instead of the game's:
+     * its own scripts end a session where the boss is dead already, keep guests out of boss fogs and more. */
+    const char *event=!result && lite_root[0] ? strstr(out,"/dvdroot_ps4/event/") : NULL;
+    if (event) {
+        const char *on=getenv("SHADPS4_BLOODBORNE_SEAMLESS_COOP"), *events=getenv("BB_COOP_EVENTS");
+        if (on && on[0]=='1' && events && *events) {
+            char candidate[1024]; HostStat file;
+            if ((size_t)snprintf(candidate,sizeof(candidate),"%s/%s",events,event+19)<sizeof(candidate) && !host_stat(candidate,&file)) {
+                printf("Co-op: event file %s from the co-op pack\n",event+19);
+                snprintf(out,size,"%s",candidate);
+            }
         }
     }
     if (!result && strstr(out,"/dvdroot_ps4/")) {
@@ -396,6 +410,7 @@ static int commit_file(const File *f) {
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
 static void xs_stream_open(int,int);
 static int64_t do_open(const char *guest,int flags,int mode) {
+    if (guest) bbcoop_file_opened(guest); /* co-op: the character's save slot */
     runtime_quit_on_open(guest);
     if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
     char path[1024];
@@ -809,3 +824,4 @@ void runtime_file_report(void) {
     printf("Runtime: files opened=%zu, reads=%zu (%llu bytes), writes=%zu, not found=%zu\n",
            opens,reads,(unsigned long long)bytes_read,writes,missing);
 }
+

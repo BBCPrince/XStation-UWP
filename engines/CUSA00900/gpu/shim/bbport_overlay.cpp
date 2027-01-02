@@ -54,6 +54,7 @@ asm(".section .rodata\n"
 extern "C" const unsigned char bb_font_ttf[];
 extern "C" const unsigned char bb_font_ttf_end[];
 
+extern "C" int xs_team_wanted(void); extern "C" void xs_team_draw(void); // co-op teams (xs_team.cpp)
 extern "C" void runtime_restart(void); // bb-probe (probe.c)
 
 namespace BbOverlay {
@@ -697,7 +698,7 @@ bool HandleEvent(const SDL_Event& event) {
 }
 
 bool Visible() {
-    return initialized && (menu_open || text_entry_active || BbSettings::Get().show_fps || NoticeActive());
+    return initialized && (menu_open || text_entry_active || BbSettings::Get().show_fps || NoticeActive() || xs_team_wanted());
 }
 
 void ShaderBuilt() {
@@ -874,6 +875,7 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
     if (text_entry_active) {
         TextEntryBox();
     }
+    xs_team_draw();
     if (NoticeActive()) {
         if (!menu_open) {
             ShaderNotice();

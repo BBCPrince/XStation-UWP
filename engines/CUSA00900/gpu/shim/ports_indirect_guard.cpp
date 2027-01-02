@@ -200,8 +200,11 @@ public:
             cmdbuf.dispatch(1, 1, 1);
             const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
                                              .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-                                             .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect,
-                                             .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead};
+                                             // XStation 0.1.4.549: the driver reads the counts with a copy of its own before the
+                                             // dispatch. Without "copy" here the dispatch sometimes ran with what was in the slot
+                                             // before: billions of groups, the freeze at the first world load on the PC.
+                                             .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect | vk::PipelineStageFlagBits2::eCopy,
+                                             .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead | vk::AccessFlagBits2::eTransferRead};
             cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
         });
         args = slot_buffer;

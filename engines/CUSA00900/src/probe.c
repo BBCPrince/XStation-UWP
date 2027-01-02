@@ -6,6 +6,7 @@
 #include <string.h>
 #include <inttypes.h>
 #include <cpuid.h>
+#include "bbcoop.h"
 #include "runtime.h"
 #include "gpu/bbgpu.h"
 #ifdef BB_UWP_RUNTIME_MODULE
@@ -457,6 +458,8 @@ static void crash_fixes(Segment *segments, uint64_t ns) {
         {0x2195c47,4,0x4d17de7f9dc28751ull,"\x00\x00\x10\x00"},
         {0x2199310,54,0x20620395b5dc2bull,"\x31\xd2\x4c\x01\xe2\x74\x37\x4c\x89\x6a\x08\x49\x8b\x87\xb0\x00\x00\x00\x48\x89\x02\x49\x63\x87\x80\x03\x00\x00\x49\x8b\xbc\xc7\x60\x03\x00\x00\x48\x8d\x35\xf5\x45\x00\x00\x31\xc9\x44\x8d\x41\xff\xe8\xba\xb7\x01\x00"},
         {0x4736dc8,4,0x4c4be57f9d152cd2ull,"\x00\x00\x60\x11"},
+        /* a movie skipped as it opens: wait for its sound thread to start, then to end, before its memory goes back */
+        {0x29002da,63,0xfba4a0b0e4a7b902ull,"\x49\x8d\x5e\x28\x53\x5f\xe8\xcb\x9e\xd3\xff\x83\xf8\x01\x74\x09\x77\x2d\xe8\xbf\xb7\x78\xff\xeb\xeb\x6a\x02\x5e\x53\x5f\xe8\xd3\x9f\xd3\xff\xe8\xae\xb7\x78\xff\x53\x5f\xe8\xa7\x9e\xd3\xff\x83\xf8\x03\x75\xef\x49\x8b\x7e\xf8\xe8\x09\xb3\x78\xff\x90\x90"},
     };
     unsigned done=0, all=sizeof(fixes)/sizeof(*fixes);
     for (unsigned i=0;i<all;++i) {
@@ -722,6 +725,11 @@ int main(int argc, char **argv) {
         }
     }
     image = allocate(round_page(size));
+    /* Co-op hooks' trampolines: next to the image, in reach of its rel32 jumps. */
+    enum { COOP_CODE_BYTES=1024*1024 };
+    const char *coop_env=getenv("SHADPS4_BLOODBORNE_SEAMLESS_COOP");
+    const int coop_on=coop_env && coop_env[0]=='1';
+    unsigned char *coop_code=coop_on ? runtime_low_map(COOP_CODE_BYTES,PROT_READ|PROT_WRITE|PROT_EXEC) : NULL;
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
     if (!cpu_only) {
@@ -774,8 +782,25 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif
+    if (coop_on) {
+        for (uint64_t i = 0; i < ns; ++i)
+            bbcoop_note_segment((uint64_t)(uintptr_t)(image + segments[i].address), segments[i].size, (unsigned)segments[i].flags);
+        printf("Co-op: trampolines at %p, image %p\n",(void *)coop_code,(void *)image);
+        bbcoop_install(image, module_count ? modules[0].base : size, coop_code, coop_code ? COOP_CODE_BYTES : 0, app0);
+    }
     protect(traps, round_page((import_count + 1) * 32), 5);
-    protect(image, round_page(size), 0);
+    /* Only the gaps are closed. It was the whole image for a moment, and co-op's own threads, already running, read its
+     * data then: the game ended as it started (Xbox, 2027-01-02). Each segment goes from open to its final mode in one step. */
+    for (uint64_t page=0, end=round_page(size); page<end;) {
+        uint64_t next=end; int used=0;
+        for (uint64_t i=0; i<ns; ++i) {
+            const uint64_t from=segments[i].address, to=from+round_page(segments[i].size);
+            if (page>=from && page<to) { page=to; used=1; break; }
+            if (from>page && from<next && segments[i].size) next=from;
+        }
+        if (used) continue;
+        protect(image+page,next-page,0); page=next;
+    }
     int executable_entry = 0;
     for (uint64_t i = 0; i < ns; ++i) {
         protect(image + segments[i].address, round_page(segments[i].size), (unsigned)segments[i].flags);
@@ -935,10 +960,12 @@ static int stall_stack_bounds(StallThread *s, uintptr_t *lo, uintptr_t *hi) {
     *hi=tib[1]; *lo=tib[2]; /* NT_TIB StackBase, StackLimit */
     return *lo && *hi>*lo;
 }
+#include "hold.h"
 static void stall_sample(StallThread *s) {
     uintptr_t lo, hi;
     if (!stall_stack_bounds(s,&lo,&hi)) { ++s->failed; return; }
-    if (SuspendThread(s->h)==(DWORD)-1) { ++s->failed; return; }
+    AcquireSRWLockExclusive(&xs_hold_gate); /* hold.h: never two holders */
+    if (SuspendThread(s->h)==(DWORD)-1) { ReleaseSRWLockExclusive(&xs_hold_gate); ++s->failed; return; }
     CONTEXT c;
     memset(&c,0,sizeof(c));
     c.ContextFlags=CONTEXT_CONTROL|CONTEXT_INTEGER;
@@ -966,6 +993,7 @@ static void stall_sample(StallThread *s) {
     }
     stall_scan_rsp=0;
     ResumeThread(s->h);
+    ReleaseSRWLockExclusive(&xs_hold_gate);
     if (depth && scan_words) stall_scan_append(pc,&depth,scan_words);
     if (!depth) { ++s->failed; return; }
     ++s->samples;

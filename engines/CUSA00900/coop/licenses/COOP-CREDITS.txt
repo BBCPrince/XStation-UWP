@@ -1,0 +1,65 @@
+ONLINE CO-OP IN BLOODBORNE: CREDITS AND LICENSES
+================================================
+
+The online co-op in XStation is made with
+
+    Yharnam Together: Bloodborne Seamless Co-op (BBSC) v1.5.0
+    by Yharnam Together (Kaniel), AMANISES (CLS_AMG) and Supermedo
+    https://github.com/Amanises-Yharnam-Together/BBSC-Yharnam-Together
+    https://bloodborne.seamlesscoop.dev
+
+Copyright (C) the BBSC authors, the shadPS4 Emulator Project and the other
+authors named in the source files. It is free software: you can redistribute it
+and/or modify it under the terms of the GNU General Public License as published
+by the Free Software Foundation, either version 2 of the License, or (at your
+option) any later version. It comes WITHOUT ANY WARRANTY. The license text is
+in the file LICENSE of this package; version 3 is in GPL-3.0.txt.
+
+Changed for XStation between 2026-12-27 and 2027-01-02: the mod runs inside the
+Xbox app, it uses XStation's own server and accounts, and it has its own menu
+with a friends list, open parties and blocking, plus fixes for the Xbox.
+This is not an official version of the mod. Please report XStation problems to
+XStation, not to the mod's authors.
+
+SOURCE CODE
+  The mod, exactly the version used (v1.5.0, commit
+  0bb87c1b80ca2dfc01d75931cc3cb55873c057e2):
+    https://github.com/Amanises-Yharnam-Together/BBSC-Yharnam-Together/tree/0bb87c1b80ca2dfc01d75931cc3cb55873c057e2
+  Our changes and everything around them:
+    https://github.com/BBCPrince/XStation-UWP (engines/CUSA00900/coop)
+
+MADE TOGETHER BY
+  Yharnam Together (Kaniel)   https://github.com/Amanises-Yharnam-Together/BBSC-Yharnam-Together
+  AMANISES (CLS_AMG)          https://github.com/CLSAMG22/BBSC
+  Supermedo                   https://github.com/Supermedo/bloodborne_pc
+
+THE PROJECTS THE MOD IS FORKED FROM (all GPL-2.0-or-later)
+  shadPS4                     https://github.com/shadps4-emu/shadPS4
+  shadp2p by Wozzardman       https://github.com/Wozzardman/shadp2p
+  shadnet-p2p by Wozzardman   https://github.com/Wozzardman/shadnet-p2p
+  Bloodborne PC by deadinside28   https://github.com/deadinside28/bloodborne_pc
+  Windows port by Supermedo   https://github.com/Supermedo/bloodborne_pc
+  AdrianCsT (now 0xCydral)    https://github.com/0xCydral/bloodborne_pc
+
+SPECIAL THANKS, AS THE MOD GIVES THEM
+  framilano (fra98_) for the Bloodborne Nucleus Co-op Handler.
+  Fahad (fhody125) for No Dream For The Hunter: the game server groundwork and
+  the fixed Chalice Dungeon data, published by Mob
+  (https://github.com/Mob100percent/NoDreamForTheHunterBB).
+  The shadNet team for shadNet, the online service the co-op server is built from.
+  Everyone who tested and supported the mod; their names are in the mod's own
+  credits: https://github.com/Amanises-Yharnam-Together/BBSC-Yharnam-Together
+
+LIBRARIES THE CO-OP PART USES (license texts in this folder)
+  Protocol Buffers            protobuf-BSD-3-Clause.txt
+  Abseil                      abseil-Apache-2.0.txt
+  OpenSSL 3                   openssl-Apache-2.0.txt
+  MiniUPnPc                   miniupnpc-BSD-3-Clause.txt
+  cpp-httplib                 cpp-httplib-MIT.txt
+  wepoll                      wepoll-BSD-2-Clause.txt
+  JSON for Modern C++         nlohmann-json-MIT.txt
+  Noto Serif (menu headings)  OFL-NotoSerif.txt
+
+No game files are included. Bloodborne is developed by FromSoftware and published
+by Sony Interactive Entertainment. This is a free fan-made project, not
+affiliated with them. You need your own copy of the game.

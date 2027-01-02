@@ -12,6 +12,7 @@
  *   Enter Options, Tab left touchpad, Backspace right touchpad,
  *   IJKL d-pad (I up, K down, J left, L right). */
 #define _GNU_SOURCE
+#include "bbcoop.h"
 #include "runtime.h"
 #include "gpu/bbgpu.h"
 #include "runtime_input_config.h"
@@ -446,11 +447,13 @@ static const InputConfig *active_config(void) {
 /* audit 2026-12-05: the Xbox pad path sent the touchpad button with no touch, which the game reads as the left
  * half. Same rule as the PC's Back combo: View + d-pad left/right clicks that half while held (the d-pad press
  * is not passed on), View alone clicks the left half for 150 ms when released. */
+static int view_down; /* co-op: View itself, held for the team screen (the code below takes it from the game's buttons) */
 static void audit_uwp_touch(PadData *d) {
     static int was_down, combo;
     static uint64_t click_until;
     const int down=(d->buttons&BTN_TOUCHPAD)!=0;
     int side=-1;
+    view_down=down;
     d->buttons&=~(uint32_t)BTN_TOUCHPAD;
     if (down) {
         if (!was_down) combo=0;
@@ -718,23 +721,72 @@ static void replay_sample(PadData *d) {
 /* After the menu or the text dialog closes, buttons still held (the Cross that accepted a
  * name) stay hidden until released: the game would take them as a new press. */
 static int hold_after_capture;
+int xs_team_pad(unsigned buttons, int left); /* the left stick: y + 256 * x */
+static int coop_on(void) {
+    static int on=-1;
+    if (on<0) { const char *v=getenv("SHADPS4_BLOODBORNE_SEAMLESS_COOP"); on=v && v[0]=='1'; }
+    return on;
+}
 static void sample(PadData *d) {
     reload_config_if_requested();
     sample_host(d);
-    if (bbgpu_overlay_captures_input()) { hold_after_capture=1; return; }
+    if (!coop_on()) { if (bbgpu_overlay_captures_input()) { hold_after_capture=1; return; } }
+    else if (bbgpu_overlay_captures_input()) {
+        uint32_t ignored_buttons=0; uint8_t ignored_sticks[4]={128,128,128,128};
+        bbcoop_autoplay_pad(&ignored_buttons,ignored_sticks);
+        hold_after_capture=1;
+        if (bbcoop_cutscene_skip()) d->buttons=BTN_OPTIONS;
+        if (bbcoop_team_menu_back()) d->buttons|=BTN_CIRCLE;
+        return;
+    }
     record_sample(d);
     read_inject();
     replay_sample(d);
     d->buttons|=injected.buttons;
+    static int pad_file=-1; if (pad_file<0) { const char *v=getenv("BB_PAD_FILE"); pad_file=v && *v; }
+    if (pad_file) d->connected=1; /* the button file counts as a controller (co-op tests with nobody at the console) */
     if (injected.touch_side>=0) touch_click(d,injected.touch_side);
     else if ((d->buttons & BTN_TOUCHPAD) && !d->touch_count) touch_click(d,0);
     if (injected.buttons & BTN_L2) d->l2=255;
     if (injected.buttons & BTN_R2) d->r2=255;
     uint8_t *axes[4]={&d->left_x,&d->left_y,&d->right_x,&d->right_y};
     for (int i=0;i<4;++i) if (injected.stick[i]>=0) *axes[i]=(uint8_t)injected.stick[i];
+    if (xs_team_pad(d->buttons|(view_down ? (unsigned)BTN_TOUCHPAD : 0u),d->left_y|d->left_x<<8)) { /* our team screen takes the pad */
+        d->buttons=0; d->left_x=d->left_y=d->right_x=d->right_y=128; d->l2=d->r2=0; hold_after_capture=1;
+        if (bbcoop_cutscene_skip()) d->buttons=BTN_OPTIONS;
+        return;
+    }
+    if (coop_on()) {
+    /* Co-op autoplay (rig tests): its buttons on top, a stick it moves instead of the pad's. */
+    uint32_t autoplay_buttons=0;
+    uint8_t autoplay_sticks[4]={128,128,128,128};
+    if (bbcoop_autoplay_pad(&autoplay_buttons,autoplay_sticks)) {
+        d->buttons|=autoplay_buttons;
+        for (int i=0;i<4;i+=2)
+            if (autoplay_sticks[i]!=128 || autoplay_sticks[i+1]!=128) {
+                *axes[i]=autoplay_sticks[i]; *axes[i+1]=autoplay_sticks[i+1];
+            }
+        d->connected=1;
+    }
+    /* Party death: a downed player only keeps the menu and the camera. */
+    uint8_t sticks[4]={d->left_x,d->left_y,d->right_x,d->right_y};
+    bbcoop_party_death_pad(&d->buttons,sticks,&d->l2,&d->r2);
+    /* Kaniel 2026-10-25: the free camera (Square with L3 held toggles it): the pad flies it. */
+    bbcoop_free_camera_pad(&d->buttons,sticks,&d->l2,&d->r2);
+    for (int i=0;i<4;++i) *axes[i]=sticks[i];
+    }
     if (hold_after_capture) {
         if (d->buttons) d->buttons=0;
         else hold_after_capture=0;
+    }
+    if (coop_on()) {
+    /* Kaniel 2026-10-17: under a party's cutscene Options is a vote; the skip waits for everyone. */
+    const int vote=bbcoop_cutscene_vote_pad((d->buttons & BTN_OPTIONS)!=0);
+    if (vote==1) d->buttons&=~(uint32_t)BTN_OPTIONS;
+    else if (vote==2) d->buttons|=BTN_OPTIONS;
+    if (bbcoop_cutscene_skip()) d->buttons|=BTN_OPTIONS; /* headless: the screen is not drawn */
+    /* Kaniel 2026-10-16: the team screen over the game closed: the game's page under it too. */
+    if (bbcoop_team_menu_back()) d->buttons|=BTN_CIRCLE;
     }
 }
 

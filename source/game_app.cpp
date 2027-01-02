@@ -6,6 +6,7 @@
 
 #include <windows.h>
 #include "pt_import.h"
+#include "coop_host.h"
 
 #include <windows.ui.xaml.media.dxinterop.h>
 
@@ -437,6 +438,13 @@ void InitializeRuntime() {
         const auto localText=to_string(localPath),packageText=to_string(gameFolder);
         const int started=initializeBb(localText.c_str(),packageText.c_str());
         Log("bloodborne_engine_initialize="+std::to_string(started));
+        // XStation (2026-12-29): "Play online" in the game's menu. The 30 FPS engine has no menu and no such export.
+        using CoopSet=void(__cdecl*)(int(__cdecl*)(int,char*,size_t));
+        if (const auto coopSet=reinterpret_cast<CoopSet>(GetProcAddress(runtimeModule,"xs_coop_set_host"))) {
+            CoopHost::local=Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str();
+            CoopHost::title=localPath; CoopHost::games=gameFolder; CoopHost::note=[](const std::string& s){ Log(s); };
+            coopSet(CoopHost::Online);
+        }
         if (started) { loadError=started; phase=3; }
         return;
     }
@@ -617,6 +625,7 @@ struct App : ApplicationT<App> {
     StackPanel info{nullptr};
 
     TextBlock status{nullptr}, memory{nullptr}, hud{nullptr};
+    bool hideStats{}; // XStation (2026-12-29): the dashboard's "Memory and FPS text" is off (LocalState\hide-stats.txt = 1)
 
     Button startButton{nullptr};
 
@@ -1159,11 +1168,17 @@ struct App : ApplicationT<App> {
 
         memory=text(L"Reading app memory…",16); root.Children().Append(info);
 
+        {
+            std::ifstream choice(std::wstring(ApplicationData::Current().LocalFolder().Path())+L"\\hide-stats.txt");
+            int value=0; hideStats=(choice>>value) && value==1;
+            Log(std::string("stats_text=")+(hideStats?"hidden":"shown"));
+        }
         hud=TextBlock(); hud.FontSize(16); hud.Margin(Thickness{12}); hud.VerticalAlignment(VerticalAlignment::Top);
 
         hud.Foreground(Media::SolidColorBrush(Windows::UI::Colors::White())); hud.Visibility(Visibility::Collapsed); root.Children().Append(hud);
 
         rootGrid=root;
+        CoopHost::ui=root.Dispatcher();
         if (available) ShowLoadingArt();
 
         using SetTextHost=int(__cdecl*)(const TlouTextInputHost*);
@@ -1396,7 +1411,7 @@ struct App : ApplicationT<App> {
                     loggedWarmup=true;Log("shader_warmup_complete=true; graphics="+std::to_string(warmup[3])+"; compute="+std::to_string(warmup[4])+"; skipped="+std::to_string(warmup[5])+"; deferred="+std::to_string(warmup[6])+"; elapsed_ms="+std::to_string(warmup[7])+"; reason="+std::to_string(warmup[8]));
                 }
             }
-            memory.Text(label); hud.Text(label+shaderLabel);
+            memory.Text(label); hud.Text(hideStats ? hstring(shaderLabel.empty() ? shaderLabel : shaderLabel.substr(3)) : hstring(label+shaderLabel)); // shader progress stays
 
             if (phase==2) status.Text(L"Native runtime returned successfully.");
 

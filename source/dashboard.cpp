@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -48,6 +49,7 @@
 #include "game_prepare.h"
 #include "tlou_assets.h"
 #include "bb_lite.h"
+#include "coop_online.h"
 #include "qr_code.h"
 #include "third_party/miniz/miniz.h"
 #include <fileapifromapp.h>
@@ -119,6 +121,7 @@ bool RunsAsApp() {
 
 bool HasFpsChoice(const std::wstring& title) { const auto id = GameEngineId(title); return id != L"CUSA01127" && id != L"CUSA07408" && id != L"CUSA02299"; }
 bool HasFsrChoice(const std::wstring& title) { return GameEngineId(title) == L"CUSA00552"; }
+bool HasCoop(const std::wstring& title) { return GameEngineId(title) == L"CUSA00900"; } // 2026-12-28
 bool HasResolutionChoice(const std::wstring& title) { return GameEngineId(title) == L"CUSA00900"; }
 // 2026-11-17 (other regions): the engine folder of a title (its own, or the one its image matched).
 bool EngineExists(const std::wstring& package, const std::wstring& title) {
@@ -697,7 +700,7 @@ struct DashApp : ApplicationT<DashApp> {
     std::atomic<uint64_t> deletedFiles{0}, deleteFailures{0};
     std::wstring deletingTitle;
     bool devPlay = false, devDelete = false, devLogs = false, devLogsConsole = false, devSaves = false, devSavesImport = false;
-    int devWait = 0;
+    int devWait = 0, devCoop = 0;
     std::vector<UsbItem> usb;
     std::map<std::wstring, std::pair<int, std::wstring>> compatCache; // CompatKey -> (compat, compatNote); UI thread only
     std::atomic<bool> compatRunning{false};
@@ -791,6 +794,9 @@ struct DashApp : ApplicationT<DashApp> {
     Border playButton{nullptr}, details{nullptr}, fpsButton{nullptr}, upscaleButton{nullptr};
     // XStation (2026-11-15): the Details view (confirm questions still use detailsText).
     StackPanel detailsView{nullptr};
+    TextBlock dCoop{nullptr}, dStats{nullptr};
+    FrameworkElement dCoopRow{nullptr};
+    bool coopOpen = false; // a co-op box is on screen: it has the buttons
     HyperlinkButton ptAttribution{nullptr};
     TextBlock dTitle{nullptr}, dSub{nullptr}, dFolder{nullptr}, dSaves{nullptr}, dEngine{nullptr}, dBoot{nullptr}, dCpu{nullptr},
         dStatus{nullptr};
@@ -990,6 +996,9 @@ struct DashApp : ApplicationT<DashApp> {
         StackPanel options;
         options.Spacing(6);
         OptionRow(options, ButtonChip(L"☰", Color{255, 70, 78, 92}), L"CPU counter (FPS and CPU use, top right)", &dCpu);
+        OptionRow(options, ButtonChip(L"LB", Color{255, 70, 78, 92}), L"Memory and FPS text (top left, all games)", &dStats);
+        OptionRow(options, ButtonChip(L"LS", Color{255, 70, 78, 92}), L"Online play (click the left stick; 60 FPS mode)", &dCoop);
+        dCoopRow = options.Children().GetAt(options.Children().Size() - 1).as<FrameworkElement>();
         OptionRow(options, ButtonChip(L"VIEW", Color{255, 70, 78, 92}), L"Export saves (to a USB drive, or a zip on this Xbox)", nullptr);
         OptionRow(options, ButtonChip(L"X", Color{255, 40, 90, 170}), L"Import saves (from a USB drive, or a zip in DevelopmentFiles\\XStation\\Saves)", nullptr);
         OptionRow(options, ButtonChip(L"RS", Color{255, 70, 78, 92}), L"Copy logs to the USB drive (click the right stick; for bug reports)", nullptr);
@@ -2046,6 +2055,15 @@ struct DashApp : ApplicationT<DashApp> {
             dBoot.Foreground(g.hasBoot ? White(230) : Solid(255, 240, 120, 110));
             dCpu.Text(g.cpu ? L"On" : L"Off");
             dCpu.Foreground(g.cpu ? Solid(255, 110, 220, 140) : White(150));
+            const bool stats = !StatsHidden();
+            dStats.Text(stats ? L"On" : L"Off");
+            dStats.Foreground(stats ? Solid(255, 110, 220, 140) : White(150));
+            dCoopRow.Visibility(HasCoop(g.id) ? Visibility::Visible : Visibility::Collapsed);
+            if (HasCoop(g.id)) {
+                const bool on = Coop::Wanted(local + L"\\Titles\\" + g.id);
+                dCoop.Text(on ? L"On" : L"Off");
+                dCoop.Foreground(on ? Solid(255, 110, 220, 140) : White(150));
+            }
         }
     }
 
@@ -3427,6 +3445,271 @@ struct DashApp : ApplicationT<DashApp> {
     }
 
     void StartGame(const std::wstring& id, const std::wstring& title) {
+        // 2026-12-29: the 60 FPS engine lets the title's Play Online decide. Nothing goes to the co-op server here.
+        if (HasCoop(id)) {
+            const std::wstring folder = local + L"\\Titles\\" + id;
+            CreateDirectoryW((local + L"\\Titles").c_str(), nullptr);
+            CreateDirectoryW(folder.c_str(), nullptr);
+            bool menu = false;
+            for (const auto& g : games) if (g.id == id) menu = g.fps == 60 && !g.fsr;
+            menu = menu && Coop::Wanted(folder);
+            if (!menu || !Coop::WriteLate(folder, Coop::Load(local, Coop::ServerUrl(dataRoot)))) {
+                std::ofstream off(folder + L"\\coop.txt", std::ios::trunc);
+                off << "on=0\n";
+            }
+        }
+        LaunchGame(id, title);
+    }
+
+    // XStation (2026-12-29): the gamertag of who is playing, for the co-op name. Empty: not an Xbox, not allowed, or no
+    // answer; then the player types a name. Never DisplayName: on an Xbox that is the person's real name. Only read when the co-op box needs it, and shown before it goes anywhere. The log never holds the name.
+    Windows::Foundation::IAsyncOperation<hstring> XboxName() {
+        hstring name;
+        if (Windows::System::Profile::AnalyticsInfo::VersionInfo().DeviceFamily() != L"Windows.Xbox") co_return name;
+        apartment_context ui;
+        size_t users = 0;
+        try {
+            using namespace std::chrono_literals;
+            const auto find = Windows::System::User::FindAllAsync();
+            for (int i = 0; i < 100 && find.Status() == Windows::Foundation::AsyncStatus::Started; ++i) { co_await resume_after(100ms); co_await ui; }
+            if (find.Status() == Windows::Foundation::AsyncStatus::Completed) {
+                const auto all = find.GetResults();
+                users = all.Size();
+                for (const auto& user : all) {
+                    if (user.AuthenticationStatus() == Windows::System::UserAuthenticationStatus::Unauthenticated) continue;
+                    const auto ask = user.GetPropertyAsync(L"Gamertag");
+                    // The Xbox may ask the player for permission: leave them time to answer.
+                    for (int i = 0; i < 600 && ask.Status() == Windows::Foundation::AsyncStatus::Started; ++i) { co_await resume_after(100ms); co_await ui; }
+                    if (ask.Status() == Windows::Foundation::AsyncStatus::Completed) if (const auto value = ask.GetResults()) name = unbox_value_or<hstring>(value, L"");
+                    if (!name.empty()) break;
+                }
+            }
+        } catch (hresult_error const& e) { UsbLog(L"co-op gamertag error " + std::to_wstring((int)e.code().value)); }
+        co_await ui;
+        UsbLog(L"co-op gamertag users " + std::to_wstring(users) + L" length " + std::to_wstring(name.size()));
+        co_return name;
+    }
+
+    // ---- online co-op (2026-12-28, coop_online.h) ----
+    // Where the co-op key is kept: first the folder that stays when XStation is deleted.
+    std::vector<std::wstring> KeyFolders() const { return dataRoot == local ? std::vector<std::wstring>{local} : std::vector<std::wstring>{dataRoot, local}; }
+    // One box: what it says or asks, and up to three buttons. 1 the first, 2 the second, 0 closed.
+    Windows::Foundation::IAsyncOperation<int32_t> CoopBox(hstring title, UIElement body, hstring first, hstring second, hstring close, Control focus) {
+        ContentDialog box;
+        box.Title(box_value(title));
+        box.Content(body);
+        box.RequestedTheme(ElementTheme::Dark);
+        box.PrimaryButtonText(first);
+        if (!second.empty()) box.SecondaryButtonText(second);
+        if (!close.empty()) box.CloseButtonText(close);
+        box.DefaultButton(ContentDialogButton::Primary);
+        if (focus) box.Opened([focus](auto const&, auto const&) { focus.Focus(FocusState::Programmatic); });
+        const auto r = co_await box.ShowAsync();
+        co_return r == ContentDialogResult::Primary ? 1 : r == ContentDialogResult::Secondary ? 2 : 0;
+    }
+    StackPanel CoopText(const std::wstring& text, const std::wstring& error = L"") {
+        StackPanel body;
+        body.Spacing(12);
+        body.MinWidth(420);
+        const auto add = [&](const std::wstring& value, SolidColorBrush brush) {
+            auto t = Text(value, 15, brush);
+            t.TextWrapping(TextWrapping::Wrap);
+            t.TextTrimming(TextTrimming::None);
+            body.Children().Append(t);
+        };
+        if (!text.empty()) add(text, White(225));
+        if (!error.empty()) add(error, Solid(255, 255, 140, 120));
+        return body;
+    }
+    TextBox CoopField(StackPanel const& body, const wchar_t* label, const std::wstring& value, int longest) {
+        TextBox t;
+        t.Header(box_value(label));
+        t.Text(value);
+        t.MaxLength(longest);
+        t.IsSpellCheckEnabled(false);
+        t.IsTextPredictionEnabled(false);
+        body.Children().Append(t);
+        return t;
+    }
+    PasswordBox CoopPassword(StackPanel const& body, const wchar_t* label) {
+        PasswordBox p;
+        p.Header(box_value(label));
+        p.MaxLength(128);
+        body.Children().Append(p);
+        return p;
+    }
+    // `work` off the UI thread, with a line at the bottom meanwhile.
+    Windows::Foundation::IAsyncAction CoopWork(std::wstring line, std::function<void()> work) {
+        apartment_context ui;
+        notice.Text(line);
+        co_await resume_background();
+        work();
+        co_await ui;
+        notice.Text(L"");
+    }
+
+    // Asks for a name and password: an account that exists (making = false), a new one, or a new password by recovery code.
+    Windows::Foundation::IAsyncOperation<bool> CoopSignIn(std::string url, bool making) {
+        std::wstring name, error;
+        hstring kept, keptAgain; // what was typed stays when only the name was refused
+        bool recover = false;
+        for (;;) {
+            auto body = CoopText(making ? L"Choose a name and a password for the co-op server. The password is sent only to that server and isn't kept on this Xbox."
+                                 : recover ? L"Type the recovery code you got when you made the account, and a new password."
+                                           : L"Sign in with your co-op name and password.", error);
+            TextBox nameBox = CoopField(body, L"Name (3 to 20 letters or digits)", name, 20), code{nullptr};
+            if (recover) code = CoopField(body, L"Recovery code", L"", 64);
+            PasswordBox first = CoopPassword(body, making || recover ? L"New password (at least 10 characters)" : L"Password"), again{nullptr};
+            if (making || recover) again = CoopPassword(body, L"The same password again");
+            first.Password(kept);
+            if (again) again.Password(keptAgain);
+            kept = keptAgain = {};
+            const int choice = co_await CoopBox(making ? L"Create a co-op account" : recover ? L"Forgot your password" : L"Sign in to co-op", body,
+                                                making ? L"Create" : recover ? L"Set password" : L"Sign in", making || recover ? L"" : L"Forgot password", L"Back", nameBox);
+            name = nameBox.Text().c_str();
+            error.clear();
+            if (choice == 0) { if (recover) { recover = false; continue; } co_return false; }
+            if (choice == 2) { recover = true; continue; }
+            if (again && again.Password() != first.Password()) { error = L"The two passwords aren't the same."; continue; }
+            std::string who = to_string(nameBox.Text()), word = to_string(first.Password()), typed = code ? to_string(code.Text()) : std::string();
+            while (!who.empty() && who.back() == ' ') who.pop_back();
+            if (who.empty() || word.empty()) { error = L"Type your name and password."; continue; }
+            if (making) { kept = first.Password(); keptAgain = again.Password(); }
+            Coop::Result r;
+            co_await CoopWork(making ? L"Creating your co-op account\u2026" : L"Signing in to the co-op server\u2026", [&] {
+                r = making ? Coop::SignUp(url, who, word) : recover ? Coop::Recover(url, who, typed, word) : Coop::SignIn(url, who, word);
+            });
+            SecureZeroMemory(word.data(), word.size());
+            if (!r.ok) { error = r.error; continue; }
+            kept = keptAgain = {};
+            if (r.account.name.empty()) r.account.name = who;
+            if (!Coop::Save(local, r.account)) { error = L"Couldn't save the sign-in. Check the free space."; continue; }
+            if (!r.recovery.empty()) {
+                for (int seen = 0; seen != 1;) { // B closes a box too: the code comes back until the button is pressed
+                    auto shown = CoopText(L"This is your recovery code. Write it down or take a photo of it now: it is the only way back in if you forget your password, and it is not shown again.");
+                    auto big = Text(Widen(r.recovery), 24);
+                    big.TextWrapping(TextWrapping::Wrap);
+                    big.TextTrimming(TextTrimming::None);
+                    big.IsTextSelectionEnabled(true);
+                    shown.Children().Append(big);
+                    seen = co_await CoopBox(L"Keep this code", shown, L"I wrote it down", L"", L"", nullptr);
+                }
+            }
+            co_return true;
+        }
+    }
+
+    // The co-op code is theirs; full credits and licenses are in the package (licenses/COOP-CREDITS.txt).
+    static constexpr const wchar_t* kCoopCredit = L"\n\nOnline co-op is made with Yharnam Together: Bloodborne Seamless Co-op (BBSC) v1.5.0 by Kaniel, CLS_AMG (Amanises) and Supermedo, "
+                                                  L"changed for Xbox. Free software under the GNU GPL, version 2 or later.";
+    fire_and_forget CoopMenu() {
+        if (coopOpen || tab != 0 || !detailsOpen || confirmOpen || deleting || launching || savesBusy || games.empty()) co_return;
+        if (!HasCoop(games[selected].id)) co_return;
+        auto keep = get_strong();
+        const std::wstring id = games[selected].id, title = local + L"\\Titles\\" + id;
+        coopOpen = true;
+        try {
+            const std::string url = Coop::ServerUrl(dataRoot);
+            bool asked = false, password = false, turnOn = false;
+            std::string gamertag;
+            std::wstring typed;
+            for (std::wstring error;;) {
+                Coop::Account account = Coop::Load(local, url);
+                if (!account.SignedIn() && password) { // a name and password instead: the same account on several Xboxes
+                    auto body = CoopText(L"With a name and password you can use the same co-op account on more than one Xbox.", error);
+                    error.clear();
+                    const int choice = co_await CoopBox(L"Co-op name and password", body, L"Sign in", L"Create account", L"Back", nullptr);
+                    if (!choice) { password = false; continue; }
+                    co_await CoopSignIn(url, choice == 2);
+                    continue;
+                }
+                if (!account.SignedIn()) {
+                    if (!asked) {
+                        notice.Text(L"Reading your gamertag\u2026");
+                        gamertag = to_string(co_await XboxName());
+                        notice.Text(L"");
+                        asked = true;
+                    }
+                    const std::string name = Coop::NameFor(url, gamertag, KeyFolders());
+                    const std::wstring about = L"Play Bloodborne with friends over the internet, up to 5 hunters in one world. You can also just start the game and pick Play Online on its title screen. Everyone needs this version of XStation "
+                                               L"and their own copy of the game.\n\n";
+                    TextBox field{nullptr};
+                    auto body = CoopText(about + (name.empty() ? L"Type the name other players will see. There is no password: this Xbox remembers you."
+                                                               : L"Your co-op name is " + Widen(name) + L", from your gamertag. Friends add you by it, and other players can see it. There is no password: this Xbox remembers you.") + kCoopCredit, error);
+                    if (name.empty()) field = CoopField(body, L"Name (3 to 20 letters or digits)", typed, 20);
+                    error.clear();
+                    const int choice = co_await CoopBox(L"Online co-op", body, L"Set it up now", L"Use a password", L"Close", field);
+                    if (!choice) break;
+                    if (choice == 2) { password = true; continue; }
+                    std::string who = gamertag;
+                    if (field) {
+                        typed = field.Text().c_str();
+                        who = to_string(field.Text());
+                        while (!who.empty() && who.back() == ' ') who.pop_back();
+                        error = Coop::NameProblem(who);
+                        if (!error.empty()) continue;
+                    }
+                    Coop::Result r;
+                    const auto folders = KeyFolders();
+                    co_await CoopWork(L"Signing in to the co-op server\u2026", [&] { r = Coop::SignInAs(url, who, folders); });
+                    if (r.shut) {
+                        auto why = CoopText(L"Your co-op sign-in is saved here, but this Xbox can't open its lock right now. Restarting the Xbox and trying again may help.\n\n"
+                                            L"You can also start over with a new name. Your old name, its friends and its worlds stay on the server, but this Xbox can't use them any more.", L"");
+                        if (co_await CoopBox(L"Saved sign-in can't be opened", why, L"Try later", L"Start over", L"Close", nullptr) == 2 && !Coop::StartOver(url, who, folders))
+                            error = L"Couldn't change the saved sign-in. Check the free space.";
+                        continue;
+                    }
+                    if (!r.ok) { error = r.error; continue; }
+                    if (!Coop::Save(local, r.account)) { error = L"Couldn't save the sign-in. Check the free space."; continue; }
+                    turnOn = true;
+                    continue;
+                }
+                const bool on = Coop::Wanted(title);
+                const std::string plain = Coop::NameFrom(account.tag);
+                auto body = CoopText(L"Signed in as " + Widen(account.name) + L"." +
+                                     (!plain.empty() && account.name != plain ? L" (" + Widen(plain) + L" was already taken on this server.)" : L"") + L"\n\n" +
+                                     (Coop::NotLocked(KeyFolders()) ? L"This Xbox couldn't lock your saved sign-in, so the file is kept unlocked. Don't share XStation's files.\n\n" : L"") +
+                                     (on ? L"Start the game in the 60 FPS mode and pick Play Online on Bloodborne's own title screen. Your friends list opens after you choose your save. If you pick Play Offline, nothing goes online.\n\nTo block someone, pick them in your party or friends list and press X."
+                                         : L"Online play is off. The game starts normally, and Play Online on its title screen does nothing.") + kCoopCredit, error);
+                error.clear();
+                const int choice = turnOn && !on ? 1 : co_await CoopBox(L"Online co-op", body, on ? L"Turn it off" : L"Turn it on", L"Sign out", L"Close", nullptr);
+                turnOn = false;
+                if (!choice) break;
+                if (choice == 2) {
+                    password = false;
+                    Coop::SetWanted(title, false);
+                    Coop::Forget(local);
+                    co_await CoopWork(L"Signing out\u2026", [&] { Coop::SignOut(account); });
+                    continue;
+                }
+                if (on) { if (!Coop::SetWanted(title, false)) error = L"Couldn't save the co-op setting."; continue; }
+                CreateDirectoryW((local + L"\\Titles").c_str(), nullptr);
+                CreateDirectoryW(title.c_str(), nullptr);
+                Game g;
+                bool found = false;
+                for (const auto& each : games) if (each.id == id) { g = each; found = true; }
+                if (!found) break;
+                bool ok = false;
+                co_await CoopWork(L"Making the co-op files from your game\u2026", [&] { ok = Coop::MakeEvents(g.folder, title, error); });
+                if (!ok) continue;
+                // Co-op is the 60 FPS mode for everyone: the engine it is in, and the speed the others' games run at.
+                {
+                    std::ofstream limit(title + L"\\frame-limit.txt", std::ios::trunc);
+                    limit << 60;
+                    if (!limit.flush()) { error = L"Couldn't save the FPS choice."; continue; }
+                }
+                DeleteFileW((title + L"\\frame-gen.txt").c_str());
+                if (!Coop::SetWanted(title, true)) { error = L"Couldn't save the co-op setting."; continue; }
+                for (auto& each : games) if (each.id == id) { each.fps = 60; each.fsr = false; ShowFpsChoice(each); upscaleLabel.Text(each.PictureLabel()); }
+            }
+        } catch (hresult_error const& e) {
+            UsbLog(L"co-op box error " + std::to_wstring((int)e.code().value)); // never what was typed
+        } catch (...) { UsbLog(L"co-op box error"); }
+        coopOpen = false;
+        Refresh(false);
+    }
+
+    void LaunchGame(const std::wstring& id, const std::wstring& title) {
         {
             std::wofstream request(local + L"\\play.txt", std::ios::trunc);
             request << id;
@@ -3537,7 +3820,25 @@ struct DashApp : ApplicationT<DashApp> {
         g.cpu = on;
         Refresh(false);
         notice.Text(on ? g.title + L" will show the CPU counter (FPS and CPU use per core) in the top right corner."
-                       : g.title + L" won't show the CPU counter. XStation's memory and FPS line stays.");
+                       : g.title + L" won't show the CPU counter." + (StatsHidden() ? L"" : L" XStation's memory and FPS text stays."));
+    }
+
+    // XStation (2026-12-29): XStation's own memory and FPS text (top left) on or off, all games: hide-stats.txt = 1 hides it;
+    // game_app.cpp reads it when a game starts.
+    bool StatsHidden() {
+        std::ifstream file(local + L"\\hide-stats.txt");
+        int value = 0;
+        return (file >> value) && value == 1;
+    }
+    void ToggleStats() {
+        if (tab != 0 || !detailsOpen || confirmOpen || deleting || launching || games.empty()) return;
+        const bool hide = !StatsHidden();
+        std::ofstream file(local + L"\\hide-stats.txt", std::ios::trunc);
+        file << (hide ? 1 : 0);
+        if (!file.flush()) { notice.Text(L"Couldn't save the memory and FPS text choice."); return; }
+        file.close();
+        Refresh(false);
+        notice.Text(hide ? L"Games won't show the memory and FPS text." : L"Games will show the memory and FPS text in the top left corner.");
     }
 
     // XStation (2026-11-15): View in Details copies the game's saves to <USB>\XStation\Saves\<id>\<date time>.
@@ -3707,6 +4008,7 @@ struct DashApp : ApplicationT<DashApp> {
                 do {
                     const std::wstring name = f.cFileName;
                     if (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    if (name.size() > 4 && !_wcsnicmp(name.c_str(), L"coop", 4)) continue; // the co-op sign-in stays on this Xbox
                     const auto dot = name.rfind(L'.');
                     std::wstring ext = dot == std::wstring::npos ? L"" : name.substr(dot);
                     for (auto& c : ext) c = towlower(c);
@@ -4249,6 +4551,7 @@ struct DashApp : ApplicationT<DashApp> {
                 notice.Text(L"Deleting " + deletingTitle + L"\u2026  " + std::to_wstring(deletedFiles.load()) + L" files");
             }
         }
+        if (devCoop && !--devCoop) CoopMenu();
         if ((devPlay || devDelete || devLogs || devSaves) && devWait && !--devWait) {
             if (devSaves) {  // dev-saves-console.txt
                 devSaves = false; tab = 0; detailsOpen = true; Refresh();
@@ -4258,6 +4561,7 @@ struct DashApp : ApplicationT<DashApp> {
             if (devPlay) { devPlay = false; tab = 0; Refresh(); Play(); }
             if (devDelete) { devDelete = false; AskDelete(); ConfirmDelete(); }
         }
+        if (coopOpen) { padSeen = false; repeatDirection = 0; return; } // the box reads the pad; buttons still held after it don't count
         const auto pads = Gamepad::Gamepads();
         if (!pads.Size()) { repeatDirection = 0; return; }
         const auto reading = pads.GetAt(0).GetCurrentReading();
@@ -4278,6 +4582,7 @@ struct DashApp : ApplicationT<DashApp> {
         }
         if (on(GamepadButtons::View) && tab == 0 && detailsOpen) ExportSaves();
         if (on(GamepadButtons::RightThumbstick) && tab == 0 && detailsOpen) ExportLogs();
+        if (on(GamepadButtons::LeftThumbstick) && tab == 0 && detailsOpen) CoopMenu();
         if (tab == 1 && !usb.empty() && !usbScanning && !confirmOpen) {
             if (on(GamepadButtons::DPadDown) && usbSelected + 1 < usb.size()) { ++usbSelected; RefreshUsb(); }
             if (on(GamepadButtons::DPadUp) && usbSelected) { --usbSelected; RefreshUsb(); }
@@ -4289,7 +4594,7 @@ struct DashApp : ApplicationT<DashApp> {
         if (tab == 0 && on(GamepadButtons::Menu)) ToggleCpu();
         if (on(GamepadButtons::B)) Back();
         if (on(GamepadButtons::Y)) { if (tab == 1) MountSelected(); else Details(); }
-        if (on(GamepadButtons::LeftShoulder)) SwitchTab(tab - 1);
+        if (on(GamepadButtons::LeftShoulder)) { if (detailsOpen) ToggleStats(); else SwitchTab(tab - 1); }
         if (on(GamepadButtons::RightShoulder)) SwitchTab(tab + 1);
         const int direction = (buttons & left) ? -1 : (buttons & right) ? 1 : 0;
         const auto time = std::chrono::steady_clock::now();
@@ -4321,6 +4626,7 @@ struct DashApp : ApplicationT<DashApp> {
         CreateDirectoryW((dataRoot + L"\\Games").c_str(), nullptr);
         CreateDirectoryW((dataRoot + L"\\Import").c_str(), nullptr);
         CreateDirectoryW((dataRoot + L"\\Saves").c_str(), nullptr);  // 2026-12-01: save zips moved with Device Portal
+        try { std::thread([data = local, folders = KeyFolders()] { try { Coop::LockSaved(data, folders); } catch (...) {} }).detach(); } catch (...) {} // a co-op sign-in saved by an older XStation
         Build();
         if (gamesDriveMissing) notice.Text(L"XStation can't write to D:\\DevelopmentFiles, so it can't store games right now.");
         if (RunsAsApp()) notice.Text(kSetAsGame);
@@ -4374,6 +4680,7 @@ struct DashApp : ApplicationT<DashApp> {
                 dev >> what;
                 detailsOpen = true;
                 if (what == L"status") SaveStatus(L"Exported 16 save files (20 MB) to the USB drive: XStation\\Saves\\" + games[0].id + L"\\2026-11-15 18-40-00", true);
+                if (what == L"coop") devCoop = 60;
                 if (what == L"error") SaveStatus(L"Couldn't export the saves to the USB drive: create E:\\XStation\\Saves\\x\\savedata\\a (error 5). Your saves on the Xbox weren't changed.", false);
             }
         }
@@ -4461,6 +4768,7 @@ struct DashApp : ApplicationT<DashApp> {
         auto window = Window::Current();
         window.CoreWindow().KeyDown([this](auto const&, Windows::UI::Core::KeyEventArgs const& e) {
             using VK = Windows::System::VirtualKey;
+            if (coopOpen) return;
             switch (e.VirtualKey()) {
             case VK::Left: Move(-1); break;
             case VK::Right: Move(1); break;
@@ -4472,8 +4780,10 @@ struct DashApp : ApplicationT<DashApp> {
             case VK::X: if (tab == 1) { if (!confirmOpen) ScanUsb(); } else AskDelete(); break;
             case VK::Delete: AskDelete(); break;
             case VK::C: ToggleCpu(); break;
+            case VK::H: ToggleStats(); break;
             case VK::S: ExportSaves(); break;
             case VK::L: ExportLogs(); break;
+            case VK::O: if (detailsOpen) CoopMenu(); break;
             case VK::I: if (confirmOpen && confirmKind == 4) NextImport(); else AskImport(); break;
             case VK::Escape: Back(); break;
             case VK::Y: if (tab == 1) MountSelected(); else Details(); break;
